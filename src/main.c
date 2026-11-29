@@ -326,6 +326,7 @@ int main(int argc, char *argv[])
         {"--dynlink", &dynlink, true},
 #if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
         {"--sh4-edl", &sh4_edl, true},
+        {"--sh4-out", &sh4_edl, true},
 #endif
         {"-E", &expand_only, true},
     };
@@ -528,6 +529,9 @@ int main(int argc, char *argv[])
 #if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
     if (sh4_edl) {
         static unsigned char image[SH4CC_IMAGE_LIMIT];
+        static unsigned char converted[SH4CC_IMAGE_LIMIT];
+        const char *target = "edl";
+        const char *dot;
         const vir_function_t *graph;
         const vir_call_signature_t *signature;
         const char *message = NULL;
@@ -541,6 +545,13 @@ int main(int argc, char *argv[])
             usage_error("--sh4-edl requires --no-libc");
         if (!out)
             usage_error("--sh4-edl requires -o output.edl");
+        dot = strrchr(out, '.');
+        if (dot && !strcmp(dot, ".hh3"))
+            target = "hh3";
+        else if (dot && (!strcmp(dot, ".EXE") || !strcmp(dot, ".exe")))
+            target = "ntos";
+        else if (!dot || strcmp(dot, ".edl"))
+            usage_error("SH4 output must be .edl, .hh3 or .exe");
         filename = strrchr(out, '/');
         filename = filename ? filename + 1 : out;
         while (filename[length] && filename[length] != '.' &&
@@ -552,13 +563,22 @@ int main(int argc, char *argv[])
         main_func = find_func("main");
         graph = vir_frontend_function(main_func);
         signature = vir_frontend_signature(main_func);
-        if (sh4_vir_compile(graph, signature, command, image, sizeof(image),
-                            &produced, &message))
+        if (sh4_vir_compile(graph, signature,
+                            !strcmp(target, "edl") ? command : "compiled",
+                            image, sizeof(image), &produced, &message))
             fatal(message ? message : "SH4 VIR emission failed");
+        {
+            size_t converted_size = 0;
+            if (sh4cc_transcode(image, produced, target, converted,
+                                sizeof(converted), &converted_size,
+                                &message))
+                fatal(message ? message : "SH4 target packaging failed");
+            produced = converted_size;
+        }
         file = fopen(out, "wb");
         if (!file)
             fatal("Cannot create SH4 EDL");
-        if (fwrite(image, 1, produced, file) != produced || fclose(file))
+        if (fwrite(converted, 1, produced, file) != produced || fclose(file))
             fatal("Cannot write SH4 EDL");
         vir_frontend_release();
         global_release();
