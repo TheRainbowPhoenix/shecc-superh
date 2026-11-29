@@ -165,6 +165,7 @@ jobs:
           cmake -S examples/targets/d01 -B build/d01 \
             -DCMAKE_TOOLCHAIN_FILE=/tmp/fxsdk-exword/lib/cmake/fxsdk/EXWORD.cmake \
             -DCMAKE_PREFIX_PATH=/tmp/gint-exword \
+            -DELF2D01_EXECUTABLE=/tmp/fxsdk-exword/bin/elf2d01 \
             '-DCMAKE_MODULE_PATH=/tmp/gint-exword/lib/cmake/fxsdk;/tmp/fxsdk-exword/lib/cmake/fxsdk'
           cmake --build build/d01 --parallel 2
           mkdir -p artifacts/d01
