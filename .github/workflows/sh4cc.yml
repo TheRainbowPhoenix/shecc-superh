@@ -37,7 +37,7 @@ jobs:
             tests/sh4cc_encode_test.c -o /tmp/sh4cc-encode-test
           /tmp/sh4cc-encode-test
           python3 -m unittest discover -v -s tests -p 'sh4cc_*test.py'
-          python3 -m py_compile tools/sh4cc_package.py
+          python3 -m py_compile tools/sh4cc_package.py tools/sh4cc_build.py
       - uses: actions/upload-artifact@v4
         with:
           name: sh4cc-host-x64-development
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: TheRainbowPhoenix/NTOS_SH4
-          ref: main
+          ref: fa4bf7a38c4c49d07b563d6033e7c3ab092a8eb7
           path: dependencies/ntos
       - name: Prepare SH4 toolchain
         shell: bash
@@ -71,28 +71,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build/hh3 artifacts/hh3
-          sh4a_nofpueb-elf-gcc -O2 -ffreestanding -fno-builtin \
-            -fno-unwind-tables -fno-asynchronous-unwind-tables \
-            -I/sdk/include examples/targets/hh3/smoke.c \
-            -L/sdk -lsdk -o build/hh3/smoke.elf
-          sh4a_nofpueb-elf-strip -o build/hh3/stripped.elf build/hh3/smoke.elf
-          python3 tools/sh4cc_package.py --target hh3 \
-            --input build/hh3/stripped.elf --output artifacts/hh3/sh4cc-smoke.hh3
+          mkdir -p artifacts/hh3
+          python3 tools/sh4cc_build.py --target hh3 \
+            --source examples/targets/hh3/smoke.c \
+            --output artifacts/hh3/sh4cc-smoke.hh3
           sh4a_nofpueb-elf-readelf -h artifacts/hh3/sh4cc-smoke.hh3
       - name: Cross-build and verify NTOS SH4BE EXE
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build/ntos artifacts/ntos
-          sh4a_nofpueb-elf-gcc -ffreestanding -fno-builtin -O2 \
-            -fno-stack-protector -c examples/targets/ntos/smoke.c \
-            -o build/ntos/smoke.o
-          sh4a_nofpueb-elf-gcc -nostdlib -Wl,--emit-relocs \
-            -Wl,-e,_main -T examples/targets/ntos/payload.ld \
-            -o build/ntos/smoke.elf build/ntos/smoke.o
-          python3 tools/sh4cc_package.py --target ntos \
-            --input build/ntos/smoke.elf \
+          mkdir -p artifacts/ntos
+          python3 tools/sh4cc_build.py --target ntos \
+            --source examples/targets/ntos/smoke.c \
             --output artifacts/ntos/SH4SMOKE.EXE \
             --elf2ntx dependencies/ntos/tools/elf2ntx.py
           python3 - <<'PY'
@@ -129,7 +119,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: TheRainbowPhoenix/Exword-toybox
-          ref: main
+          ref: 68c235692f02372df48ced50374a12b9a0a958b7
           path: dependencies/toybox
       - name: Install fxSDK EX-word toolchain
         shell: bash
@@ -146,15 +136,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S examples/targets/edl -B build/edl \
-            -DCMAKE_TOOLCHAIN_FILE=/tmp/fxsdk-exword/lib/cmake/fxsdk/EXWORD.cmake \
-            -DEDELWEISS_SDK_DIR="$GITHUB_WORKSPACE/dependencies/edelweiss/sdk" \
-            -DTOYBOX_INCLUDE_DIR="$GITHUB_WORKSPACE/dependencies/toybox/include"
-          cmake --build build/edl --parallel 2
           mkdir -p artifacts/edl
-          python3 tools/sh4cc_package.py --target edl \
-            --input build/edl/sh4cc_target_smoke.edl \
-            --output artifacts/edl/sh4cc_target_smoke.edl
+          python3 tools/sh4cc_build.py --target edl \
+            --source examples/targets/edl/smoke.c \
+            --output artifacts/edl/sh4cc_target_smoke.edl \
+            --fxsdk /tmp/fxsdk-exword \
+            --edelweiss-sdk "$GITHUB_WORKSPACE/dependencies/edelweiss/sdk" \
+            --toybox-include "$GITHUB_WORKSPACE/dependencies/toybox/include"
           sh-elf-readelf -h artifacts/edl/sh4cc_target_smoke.edl
       - uses: actions/upload-artifact@v4
         with:
