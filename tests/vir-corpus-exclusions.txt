@@ -12,6 +12,8 @@
 # Runtime fixtures are separately owned by vir-runtime-workloads.txt.
 tests/arm64-register-memory-unit.c Makefile
 tests/fuzz-gen.c tests/fuzz.sh
+# Host-only SH4 machine-code emitter uses fwrite; RuK C harness tests it.
+tests/sh4cc_emit_ruk_probe.c tests/sh4cc_ruk_integration.py
 tests/vir-abstract-return-qualifiers.c tests/vir-qualifiers.sh
 tests/vir-arm64-branch-frame.c Makefile
 tests/vir-arm64-select-direct.c Makefile
