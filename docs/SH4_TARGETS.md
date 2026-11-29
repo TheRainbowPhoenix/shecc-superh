@@ -14,9 +14,16 @@ CPU, endianness, ABI, executable format and runtime.
   authoritative elf2ntx.py in NTOS_SH4.
 - examples/targets/* are GNU SH4 cross-toolchain smoke samples. Their outputs
   prove format/ABI build routes, NOT the existence of a native shecc backend.
-- The host artifact currently copies upstream x86-64 shecc to the requested
-  name sh4cc. It is a frontend/optimizer development binary: it does NOT
-  emit SH4 yet.
+- **Working SH4 bootstrap compiler:** `src/codegen/sh4/bootstrap.c`
+  implements an independent, integer-only C subset frontend plus SH4A-NOFPU
+  machine-code emission and relocatable ELF32 big-endian EDL serialization.
+  The GCC-built Toybox applet is `examples/targets/edl/sh4cc.c`, packaged as
+  `sh4cc.edl`. Its generated C program is NOT compiled by GNU GCC: SH4
+  instructions are emitted by our own backend.
+- **Still missing:** the shecc **VIR/SSA optimizer is NOT connected** to this
+  bootstrap code generator. The host artifact `sh4cc` from upstream shecc
+  remains x86-64 and does not support an `ARCH=sh4` target. This limited
+  independent compiler must not be mistaken for a finished shecc SH4 port.
 
 ## Existing packaging interface
 
@@ -36,11 +43,47 @@ than a generic binary renamed to another ABI.
    backend encoder tests and packaging contract unit tests.
 2. Hollyhock-3 official toolchain: compile a standalone HH3 sample and
    convert a freestanding NTOS payload into a PE32 EXE. Verify output.
-3. EX-word fxSDK + pinned Edelweiss + Toybox headers: compile a valid
-   sh4test command applet EDL and check its manifest, ELF class and endian.
+3. EX-word fxSDK + pinned Edelweiss + Toybox headers: compile both the EDL
+   packaging smoke app and the **GCC-built real sh4cc.edl compiler**.
+4. RuK ewxord execution: run the EDL and HH3 smoke programs, run raw original
+   SH4 instructions, then execute GCC-built `sh4cc.edl` against
+   `tests/sh4cc_bootstrap_input.c`. Read C via Toybox shell_api, write
+   `result.edl`, validate that ELF, run it inside a NEW RuK machine, check
+   return code 8, and compare the ELF byte-for-byte against the host compiler.
 
-Every current target smoke sample is compiled with GNU SH4. It must be
-replaced with sh4cc-generated code when the backend passes execution tests.
+The source that creates the `sh4cc.edl` compiler executable is currently
+compiled by GCC; the C input to this compiler is handled by sh4cc itself.
+The EDL and HH3 smoke samples are likewise still GCC-built. RuK ewxord
+currently lacks the `file_write` host service, so the integration test
+supplies a sandboxed implementation matching the Toybox shell ABI.
+
+## Using the working minimal C compiler
+
+Inside Toybox, install the CI `sh4cc.edl` artifact with the other command
+applets, then run:
+
+    sh4cc source.c result.edl
+
+The input must currently be one function, `int main(void) { ... }`.
+Supported: up to 16 integer locals, decimal/hex constants, unary +/-/!/~,
+`+`, `-`, `*`, bitwise `&`, `|`, `^`, signed comparisons, simple assignments,
+compound +=/-=, ++/--, blocks, `if/else`, `while`, `for` and `return`.
+No other functions, pointers, arrays, aggregates, system calls, floating
+point, divisions, preprocessor, or GCC/Windows CE calling conventions.
+
+The output is always a *Toybox EDL command module* using the output file's
+basename (lowercase ASCII letters, digits, hyphen or underscore) as the
+command name. It is NOT yet an HH3/NTOS converter. Source size is capped
+at 16 KiB and machine code at 1800 SH4 16-bit words. The 64-byte frame
+reserves 16 local 32-bit integer slots.
+
+On a Linux host, test the bootstrap compiler without SH4 GCC:
+
+    cc -std=c99 -O2 tools/sh4cc_bootstrap_host.c -o sh4cc-bootstrap
+    ./sh4cc-bootstrap tests/sh4cc_bootstrap_input.c result.edl result
+
+This host compiler should produce byte-for-byte the same binary as the
+GCC-built `sh4cc.edl`; CI checks that property.
 
 ## Backend milestones
 
