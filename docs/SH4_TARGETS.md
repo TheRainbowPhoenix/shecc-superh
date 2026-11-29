@@ -1,107 +1,129 @@
-# sh4cc SuperH target work — staged implementation
+# sh4cc: SH73050 SH4AL-DSP native C compilation (experimental)
 
-Branch: sh4cc. The compiler executable will be named **sh4cc**.
-CPU: SH73050 SH4AL-DSP; 32-bit integer/no-FPU. The design will separate
-CPU, endianness, ABI, executable format and runtime.
+Development branch: `sh4cc`. CPU: SH4AL-DSP, 32-bit integer/no FPU.
+The target design separates CPU, endianness, calling convention, file
+container and runtime; SH4 **big-endian** is the validated path so far.
 
-## Actual implementation status
+## Two different, working SH4 code-generation paths
 
-- SH4 16-bit instruction encoders, PC-relative branches and both endian
-  serializers are present in src/codegen/sh4/encode.h and have host unit tests.
-- tools/sh4cc_package.py checks and packages ALREADY LINKED SH4 big-endian
-  ELF/EDL or D01 images. It does not compile C, link binaries, change an ABI,
-  generate import tables or swap endian. NTOS packaging delegates to the
-  authoritative elf2ntx.py in NTOS_SH4.
-- examples/targets/* are GNU SH4 cross-toolchain smoke samples. Their outputs
-  prove format/ABI build routes, NOT the existence of a native shecc backend.
-- **Working SH4 bootstrap compiler:** `src/codegen/sh4/bootstrap.c`
-  implements an independent, integer-only C subset frontend plus SH4A-NOFPU
-  machine-code emission and relocatable ELF32 big-endian EDL serialization.
-  The GCC-built Toybox applet is `examples/targets/edl/sh4cc.c`, packaged as
-  `sh4cc.edl`. Its generated C program is NOT compiled by GNU GCC: SH4
-  instructions are emitted by our own backend.
-- **Still missing:** the shecc **VIR/SSA optimizer is NOT connected** to this
-  bootstrap code generator. The host artifact `sh4cc` from upstream shecc
-  remains x86-64 and does not support an `ARCH=sh4` target. This limited
-  independent compiler must not be mistaken for a finished shecc SH4 port.
+**On-device Toybox compiler (GCC-built):**
+`examples/targets/edl/sh4cc.c` compiles to `sh4cc.edl` through GNU SH4.
+When run inside Toybox, this applet reads C source with `shell_api` and
+generates native SH4 instructions itself using
+`src/codegen/sh4/bootstrap.c`. It does **not** use GNU GCC to compile
+the user's C source. Its small, independent parser is **not** shecc VIR.
 
-## Existing packaging interface
+**Hosted optimized shecc VIR SH4 emitter:**
+`src/codegen/sh4/vir.c` is included by `src/main.c` only when
+`SH4CC_VIR_EXPERIMENT` is defined. It consumes the *real shecc frontend,
+optimized SSA/VIR graph and phi edges* and emits SH4 instructions using
+stack-resident SSA values. It is currently a **host development compiler**,
+not yet a cross-compiled on-device version of shecc. No native `ARCH=sh4`
+bootstrap or SH4 register allocator exists. The regular ARM, ARM64, RV32
+and x64 build paths are unaffected.
 
-    python3 tools/sh4cc_package.py --target edl --input linked.edl --output out/foo.edl
-    python3 tools/sh4cc_package.py --target hh3 --input linked.elf --output out/foo.hh3
-    python3 tools/sh4cc_package.py --target ntos --input linked.elf --output out/FOO.EXE --elf2ntx ../NTOS_SH4/tools/elf2ntx.py
-    python3 tools/sh4cc_package.py --target d01 --input generated.d01 --output out/foo.d01
+Both paths share `src/codegen/sh4/encode.h` instruction primitives and
+`src/codegen/sh4/formats.c` binary-format serialization.
 
-EDL for the Toybox CLI requires a non-ALLOC .edl.cmd manifest in addition to
-normal .edl.meta. HH3 needs HH3 SDK startup and memory layout. NTOS requires
-NTOS payload linking and --emit-relocs. A .hh3 is an ELF container rather
-than a generic binary renamed to another ABI.
+## Build and use
 
-## CI jobs
+### Toybox resident compiler
 
-1. Host x86-64 build and tests: baseline upstream compiler with VIR,
-   backend encoder tests and packaging contract unit tests.
-2. Hollyhock-3 official toolchain: compile a standalone HH3 sample and
-   convert a freestanding NTOS payload into a PE32 EXE. Verify output.
-3. EX-word fxSDK + pinned Edelweiss + Toybox headers: compile both the EDL
-   packaging smoke app and the **GCC-built real sh4cc.edl compiler**.
-4. RuK ewxord execution: run the EDL and HH3 smoke programs, run raw original
-   SH4 instructions, then execute GCC-built `sh4cc.edl` against
-   `tests/sh4cc_bootstrap_input.c`. Read C via Toybox shell_api, write
-   `result.edl`, validate that ELF, run it inside a NEW RuK machine, check
-   return code 8, and compare the ELF byte-for-byte against the host compiler.
+Download `sh4cc-toybox-compiler-edl` from the sh4cc Actions workflow and
+install its `sh4cc.edl` into the Toybox command modules. In the terminal:
 
-The source that creates the `sh4cc.edl` compiler executable is currently
-compiled by GCC; the C input to this compiler is handled by sh4cc itself.
-The EDL and HH3 smoke samples are likewise still GCC-built. RuK ewxord
-currently lacks the `file_write` host service, so the integration test
-supplies a sandboxed implementation matching the Toybox shell ABI.
+    sh4cc source.c program.edl
+    sh4cc source.c program.hh3
+    sh4cc source.c PROGRAM.EXE
 
-## Using the working minimal C compiler
+For EDL, the command is the lowercase name of the output file. Input must
+currently be `int main(void) { ... }`, with up to 16 scalar int locals.
+Supported: integer constants, `volatile int` locals, arithmetic `+`, `-`,
+`*`, bitwise `&`, `|`, `^`, comparisons, assignment, `if/else`, `while`,
+`for` and `return`. Unsupported: arbitrary functions, pointers, arrays,
+32-bit division, C preprocessing, C99 library calls and floating point.
+Source limit 16 KiB; machine-code limit 1800 16-bit instructions. This is
+intended to provide a usable first on-device compiler, not full C.
 
-Inside Toybox, install the CI `sh4cc.edl` artifact with the other command
-applets, then run:
+The generated `.hh3` contains freestanding ELF32BE SuperH code with a
+minimal entry; it is *not yet linked against Hollyhock SDK services*.
+The `.EXE` is PE32, SH4BE machine `0x01A8`, Windows CE subsystem 9,
+with an integer-only entry and **no imports or base relocations**. Header
+validation and raw CPU execution pass in RuK; execution via NTOS's full PE
+loader and real hardware is **not yet verified**. These formats must not be
+mistaken for arbitrary source-level ABI compatibility.
 
-    sh4cc source.c result.edl
+### Hosted optimizing shecc -> SH4 compiler
 
-The input must currently be one function, `int main(void) { ... }`.
-Supported: up to 16 integer locals, decimal/hex constants, unary +/-/!/~,
-`+`, `-`, `*`, bitwise `&`, `|`, `^`, signed comparisons, simple assignments,
-compound +=/-=, ++/--, blocks, `if/else`, `while`, `for` and `return`.
-No other functions, pointers, arrays, aggregates, system calls, floating
-point, divisions, preprocessor, or GCC/Windows CE calling conventions.
+    make ARCH=x64 USE_QEMU=0 sh4-vir
+    out/shecc-sh4-vir --sh4-out --no-libc -o program.edl source.c
+    out/shecc-sh4-vir --sh4-out --no-libc -o program.hh3 source.c
+    out/shecc-sh4-vir --sh4-out --no-libc -o PROGRAM.EXE source.c
 
-The output is always a *Toybox EDL command module* using the output file's
-basename (lowercase ASCII letters, digits, hyphen or underscore) as the
-command name. It is NOT yet an HH3/NTOS converter. Source size is capped
-at 16 KiB and machine code at 1800 SH4 16-bit words. The 64-byte frame
-reserves 16 local 32-bit integer slots.
+`--sh4-edl` is a legacy alias of `--sh4-out`. The file extension selects
+the target container, but this experimental code generator still accepts
+only a subset of SSA operations. It has no general-purpose register
+allocator; virtual values use stack slots. Some optimized calls are
+inlined by shecc; dynamic arbitrary function calls, aggregate addressing,
+and multiple translation units remain unsupported. Integer soft division
+exists in the VIR backend, independently of the on-device bootstrap.
 
-On a Linux host, test the bootstrap compiler without SH4 GCC:
+### Standalone packaging of external SH4 input
 
-    cc -std=c99 -O2 tools/sh4cc_bootstrap_host.c -o sh4cc-bootstrap
-    ./sh4cc-bootstrap tests/sh4cc_bootstrap_input.c result.edl result
+`tools/sh4cc_build.py` and `tools/sh4cc_package.py` remain GNU SH4
+cross-toolchain build and format-validation helpers. They do not secretly
+swap target ABIs or produce the shecc optimizing backend's machine code.
 
-This host compiler should produce byte-for-byte the same binary as the
-GCC-built `sh4cc.edl`; CI checks that property.
+## RuK execution tests and GCC benchmark
 
-## Backend milestones
+`.github/workflows/sh4cc.yml` pins the `RuK` `ewxord` branch and checks:
 
-1. Wire a SH4 target descriptor and 16-bit byte-offset emission into VIR
-   machine lowering. Use conservative registers and explicit T-bit effects.
-2. Emit SH4AL-NOFPU machine instructions and run basic arithmetic/call/
-   pointer/branch tests under RuK (optimizer off/on). Keep RV32 control CI.
-3. Add allocatable SH4 registers with R0 special constraints, PR/MACH/MACL,
-   frame layouts, ABI descriptors, literal pools and delay slots.
-4. Compile and run ASTRA6 integer regression suite. Self-compile sh4cc
-   on device and check deterministic bootstrap, peak RAM and binary size.
-5. Implement GNU SH ABI, HH3 SDK ABI, Toybox EDL API and NTOS PE ABI
-   explicitly. Then make package artifact jobs use actual sh4cc output.
-6. Add little-endian target support, DSP intrinsics, advanced peepholes
-   and optional resource lifetime analysis.
+- execution of EDL and HH3 source-level smoke fixtures;
+- execution of raw original SH4 encoded instructions;
+- real O0/O2 optimized shecc VIR EDL executions;
+- the GCC-built resident sh4cc applet compiling C source into EDL, HH3,
+  and EXE, including byte-identical host/on-device output;
+- HH3 through RuK's real HH3 loader, NTOS PE's **raw code only** after
+  PE32 structure validation, and expected integer return values;
+- a benchmark corpus under `benchmarks/sh4cc/` with seven runtime-dependent
+  core cases and advanced integer division, array, and inlined-call cases.
 
-Reference contracts:
-- Edelweiss sdk/GenerateEDL.cmake, sdk/edl.ld.in
-- Exword-toybox include/shell_api.h and include/shell_format.h
-- NTOS_SH4 payload/payload.ld and tools/elf2ntx.py
-- ghcr.io/classpaddev/hollyhock-3:v2.2.2
+The GCC matrix uses the exact same C source and the pinned SH4AL-NOFPU toolchain
+at `-O0`, `-O1`, `-O2` and `-Os`. Benchmarks report **ELF .text section
+bytes** (not whole image size) and **RuK `cpu.step()` counts** (not wall-clock
+time or actual SH4 CPU cycles). GCC binaries run directly from `main`;
+sh4cc-produced EDL binaries run via the EDL loader. Unsupported C remains
+visible in the machine-readable JSON; a wrong result or runtime exception
+fails CI, not a fictitious optimization win.
+
+The initial dynamic seven-core-case VIR O2 baseline was **7.8x** as large
+and executed **10.67x** as many RuK instruction steps as GCC O2 (median).
+This is a measured reason to prioritize SSA value register allocation,
+immediate instruction selection, frame layout, literal pools and branch
+relaxation, not a claim of competitive GCC optimization. The CI artifact
+`sh4cc-ruk-gcc-benchmark-results` contains the current per-case tables
+and the exact ratios from each run.
+
+The RuK `ewxord` host-services emulator currently returns unsupported for
+`file_write`. The CI integration supplies a sandboxed Toybox-compatible
+write service so the actual resident compiler can run. This test does
+**not** prove physical EX-word flash writes or full NTOS PE process loading.
+
+## Remaining milestones
+
+1. Complete the VIR machine-lowering architecture: allocate SH4 registers
+   with R0 special constraints, model T-bit/PR/MACH/MACL, handle delay slots,
+   long branches and PC-relative literal pools.
+2. Move the full shecc optimizing frontend and VIR SH4 backend into a native
+   Toybox EDL compiler, retaining working shell file I/O. Measure device RAM
+   and code size and test self-hosting.
+3. Implement complete ABI profiles (GNU SH, Renesas, Toybox, HH3, NTOS),
+   then the little-endian output mode. No ABI should be assumed identical
+   just because the programs use the same SH73050 CPU.
+4. Complete large arrays/aggregates, dynamic function calls, soft-float and
+   eventually SH4AL-DSP intrinsics. Add hardware and full NTOS loader tests.
+
+Reference contracts: Edelweiss sdk/GenerateEDL.cmake and edl.ld.in;
+Exword-toybox include/shell_api.h and shell_format.h;
+NTOS_SH4 payload linker and elf2ntx.py;
+Hollyhock-3 toolchain ghcr.io/classpaddev/hollyhock-3:v2.2.2.
