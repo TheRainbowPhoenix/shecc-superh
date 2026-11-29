@@ -49,6 +49,12 @@
 /* Target-specific machine code generation. */
 #include "codegen/codegen.c"
 
+/* Optional stage-0 SH4 backend; this path consumes the real optimized VIR
+ * graph without changing shecc's existing multi-target bootstrap builds. */
+#if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
+#include "codegen/sh4/vir.c"
+#endif
+
 /* inlined libc */
 #include "../out/libc.inc"
 
@@ -318,6 +324,9 @@ int main(int argc, char *argv[])
         {"--no-libc", &libc, false},
         {"--no-opt", &optimize, false},
         {"--dynlink", &dynlink, true},
+#if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
+        {"--sh4-edl", &sh4_edl, true},
+#endif
         {"-E", &expand_only, true},
     };
     char *out = NULL;
@@ -326,6 +335,9 @@ int main(int argc, char *argv[])
     token_stream_t *libc_token_stream = NULL, *token_stream;
     token_t *input_tokens = NULL, *input_tail = NULL;
     bool has_binding_option = false;
+#if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
+    bool sh4_edl = false;
+#endif
 
 #ifdef __GLIBC__
     /* glibc maps each large block on its own and hands back the top of the heap
@@ -513,6 +525,46 @@ int main(int argc, char *argv[])
 
     /* Finalize graphs after all declarations and initializers are known. */
     vir_frontend_finish_globals();
+#if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
+    if (sh4_edl) {
+        static unsigned char image[SH4CC_IMAGE_LIMIT];
+        const vir_function_t *graph;
+        const vir_call_signature_t *signature;
+        const char *message = NULL;
+        const char *filename;
+        char command[16];
+        size_t produced = 0, length = 0;
+        FILE *file;
+        func_t *main_func;
+
+        if (libc)
+            usage_error("--sh4-edl requires --no-libc");
+        if (!out)
+            usage_error("--sh4-edl requires -o output.edl");
+        filename = strrchr(out, '/');
+        filename = filename ? filename + 1 : out;
+        while (filename[length] && filename[length] != '.' &&
+               length < sizeof(command) - 1) {
+            command[length] = filename[length];
+            length++;
+        }
+        command[length] = 0;
+        main_func = find_func("main");
+        graph = vir_frontend_function(main_func);
+        signature = vir_frontend_signature(main_func);
+        if (sh4_vir_compile(graph, signature, command, image, sizeof(image),
+                            &produced, &message))
+            fatal(message ? message : "SH4 VIR emission failed");
+        file = fopen(out, "wb");
+        if (!file)
+            fatal("Cannot create SH4 EDL");
+        if (fwrite(image, 1, produced, file) != produced || fclose(file))
+            fatal("Cannot write SH4 EDL");
+        vir_frontend_release();
+        global_release();
+        return 0;
+    }
+#endif
     release_parse_blocks();
     compile_native_vir(out);
     if (dump_dot) {
