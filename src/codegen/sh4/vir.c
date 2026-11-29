@@ -138,6 +138,99 @@ static void sh4_vir_epilogue(sh4_vir_state_t *s)
     sc_emit(c, sh4_nop());
 }
 
+/* Patch one short SH4 conditional branch (BF/BT, PC+4 relative). */
+static void sh4_vir_patch8(sh4cc_compiler *c, int site,
+                           uint16_t opcode, int target)
+{
+    int delta = target - site - 2;
+
+    if (site < 0 || site >= c->length || delta < -128 || delta > 127) {
+        sc_fail(c, "SH4 conditional branch exceeds 256 byte range");
+        return;
+    }
+    c->words[site] = (uint16_t)(opcode | (delta & 255));
+}
+
+/* Software restoring division, 32 iterations, no FPU or runtime helper.
+ *
+ * Input: R4 = dividend, R5 = divisor. R0/R1 are free for signs.
+ * Work:  R2 = 33rd remainder bit, R3 = quotient,
+ *        R6 = remainder, R7 = iteration count.
+ * Result: R0 = quotient or remainder, as requested.
+ *
+ * The overflow bit from ROTCL is essential when the divisor has its high bit
+ * set: a 33-bit remainder may be >= divisor even if its low 32 bits are not.
+ * Both INT_MIN's unsigned magnitude and signed remainder rules are handled
+ * without negating a signed C int in the host compiler.
+ * Division by zero, like C, is not specified by this backend.
+ */
+static void sh4_vir_divide(sh4cc_compiler *c, vir_opcode_t op)
+{
+    bool signed_div = op == VIR_OP_SDIV || op == VIR_OP_SREM;
+    bool modulo = op == VIR_OP_SREM || op == VIR_OP_UREM;
+    int skip_num = -1, skip_den = -1;
+    int loop, compare_pass, overflow_pass, skip_sub, sub_at, end_at;
+    int return_positive = -1;
+
+    if (signed_div) {
+        sc_emit(c, sh4_mov_imm8(0, 0)); /* R0: dividend negative flag */
+        sc_emit(c, 0x4411);            /* cmp/pz R4 */
+        skip_num = sc_emit(c, 0x8900); /* bt positive */
+        sc_emit(c, sh4_mov_imm8(0, 1));
+        sc_emit(c, 0x644b);            /* neg R4,R4 */
+        sh4_vir_patch8(c, skip_num, 0x8900, c->length);
+
+        sc_emit(c, sh4_mov_imm8(1, 0)); /* R1: divisor negative flag */
+        sc_emit(c, 0x4511);            /* cmp/pz R5 */
+        skip_den = sc_emit(c, 0x8900);
+        sc_emit(c, sh4_mov_imm8(1, 1));
+        sc_emit(c, 0x655b);            /* neg R5,R5 */
+        sh4_vir_patch8(c, skip_den, 0x8900, c->length);
+    }
+    sc_emit(c, sh4_mov_imm8(3, 0));   /* unsigned quotient */
+    sc_emit(c, sh4_mov_imm8(6, 0));   /* unsigned remainder */
+    sc_emit(c, sh4_mov_imm8(7, 32));  /* bit count */
+
+    loop = c->length;
+    sc_emit(c, 0x4400); /* shll R4: dividend's next top bit enters T */
+    sc_emit(c, 0x4624); /* rotcl R6: rem=(rem<<1)|T; T=overflow */
+    sc_emit(c, 0x0229); /* movt R2: overflow of 33-bit remainder */
+    sc_emit(c, 0x4300); /* shll R3: prepare next quotient bit */
+    sc_emit(c, 0x3652); /* cmp/hs R5,R6: unsigned remainder >= divisor */
+    compare_pass = sc_emit(c, 0x8900); /* bt subtract */
+    sc_emit(c, 0x2228);                /* tst R2,R2 */
+    overflow_pass = sc_emit(c, 0x8b00); /* bf subtract if 33rd bit */
+    skip_sub = sc_bra(c, -1);
+    sub_at = c->length;
+    sc_emit(c, 0x3658); /* sub R5,R6 */
+    sc_emit(c, 0x7301); /* add #1,R3 */
+    end_at = c->length;
+    sh4_vir_patch8(c, compare_pass, 0x8900, sub_at);
+    sh4_vir_patch8(c, overflow_pass, 0x8b00, sub_at);
+    sc_patch(c, skip_sub, end_at);
+    sc_emit(c, 0x4710); /* dt R7: T=1 when zero */
+    {
+        int branch = sc_emit(c, 0x8b00); /* bf loop while count != 0 */
+        sh4_vir_patch8(c, branch, 0x8b00, loop);
+    }
+
+    if (signed_div) {
+        if (modulo) {
+            sc_emit(c, 0x2008); /* tst R0,R0 */
+            return_positive = sc_emit(c, 0x8900);
+            sc_emit(c, 0x666b); /* neg R6,R6 */
+        } else {
+            sc_emit(c, sh4_mov_rr(0, 2));
+            sc_emit(c, 0x221a); /* xor R1,R2 */
+            sc_emit(c, 0x2228); /* tst R2,R2 */
+            return_positive = sc_emit(c, 0x8900);
+            sc_emit(c, 0x633b); /* neg R3,R3 */
+        }
+        sh4_vir_patch8(c, return_positive, 0x8900, c->length);
+    }
+    sc_emit(c, sh4_mov_rr(modulo ? 6 : 3, 0));
+}
+
 /* Materialize SSA integer values and spill at each definition. */
 static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
 {
@@ -203,6 +296,10 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
     case VIR_OP_ADD:
     case VIR_OP_SUB:
     case VIR_OP_MUL:
+    case VIR_OP_SDIV:
+    case VIR_OP_UDIV:
+    case VIR_OP_SREM:
+    case VIR_OP_UREM:
     case VIR_OP_BITAND:
     case VIR_OP_BITOR:
     case VIR_OP_BITXOR:
@@ -222,6 +319,14 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
             break;
         case VIR_OP_MUL:
             sc_binary(c, '*');
+            break;
+        case VIR_OP_SDIV:
+        case VIR_OP_UDIV:
+        case VIR_OP_SREM:
+        case VIR_OP_UREM:
+            sc_emit(c, sh4_mov_rr(1, 4));
+            sc_emit(c, sh4_mov_rr(0, 5));
+            sh4_vir_divide(c, v->opcode);
             break;
         case VIR_OP_BITAND:
             sc_binary(c, '&');
