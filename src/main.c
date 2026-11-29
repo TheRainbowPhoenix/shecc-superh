@@ -324,10 +324,7 @@ int main(int argc, char *argv[])
         {"--no-libc", &libc, false},
         {"--no-opt", &optimize, false},
         {"--dynlink", &dynlink, true},
-#if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
-        {"--sh4-edl", &sh4_edl, true},
-        {"--sh4-out", &sh4_edl, true},
-#endif
+
         {"-E", &expand_only, true},
     };
     char *out = NULL;
@@ -356,6 +353,13 @@ int main(int argc, char *argv[])
         fatal("Unable to allocate input file list");
 
     for (int i = 1; i < argc; i++) {
+#if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
+        if (!strcmp(argv[i], "--sh4-edl") ||
+            !strcmp(argv[i], "--sh4-out")) {
+            sh4_edl = true;
+            continue;
+        }
+#endif
         size_t flag = 0;
 
         while (flag < sizeof(flags) / sizeof(*flags) &&
