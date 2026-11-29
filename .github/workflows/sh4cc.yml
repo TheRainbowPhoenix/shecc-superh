@@ -361,6 +361,8 @@ jobs:
             --compiler-edl artifacts/edl/sh4cc.edl \
             --source-file tests/sh4cc_bootstrap_input.c \
             --host-reference artifacts/reference/result.edl \
+            --host-hh3 artifacts/compiled/result.hh3 \
+            --host-exe artifacts/compiled/RESULT.EXE \
             --vir-o0 artifacts/vir/vir-o0.edl \
             --vir-o2 artifacts/vir/vir-o2.edl \
             --generated-hh3 artifacts/compiled/result.hh3 \
