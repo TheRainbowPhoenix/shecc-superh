@@ -78,7 +78,7 @@ def read_elf(path):
 def check_edl(sections):
     meta = sections.get(".edl.meta")
     if not meta or meta[0] != 1 or meta[1] & 2 or len(meta[2]) < 8:
-        raise PackageError("EDL requires a non-ALLOC .edl.meta section")
+        raise PackageError("EDL requires a non-ALLOC .edl.meta metadata section")
     if struct.unpack_from(">II", meta[2]) != (META_MAGIC, 1):
         raise PackageError("Invalid Edelweiss EDL metadata")
     cmd = sections.get(".edl.cmd")
