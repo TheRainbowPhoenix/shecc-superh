@@ -38,6 +38,23 @@ jobs:
           /tmp/sh4cc-encode-test
           python3 -m unittest discover -v -s tests -p 'sh4cc_*test.py'
           python3 -m py_compile tools/sh4cc_package.py tools/sh4cc_build.py
+      - name: Build bootstrap C-to-SH4 compiler and validate its ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic \
+            tools/sh4cc_bootstrap_host.c -o /tmp/sh4cc-bootstrap
+          /tmp/sh4cc-bootstrap tests/sh4cc_bootstrap_input.c \
+            artifacts/host/result.edl result
+          python3 tools/sh4cc_package.py --target edl \
+            --input artifacts/host/result.edl \
+            --output artifacts/host/result-validated.edl
+          cmp artifacts/host/result.edl artifacts/host/result-validated.edl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-bootstrap-reference-edl
+          path: artifacts/host/result.edl
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: sh4cc-host-x64-development
@@ -154,6 +171,7 @@ jobs:
           python3 tools/sh4cc_build.py --target edl \
             --source examples/targets/edl/smoke.c \
             --output artifacts/edl/sh4cc_target_smoke.edl \
+            --compiler-output artifacts/edl/sh4cc.edl \
             --fxsdk /tmp/fxsdk-exword \
             --edelweiss-sdk "$GITHUB_WORKSPACE/dependencies/edelweiss/sdk" \
             --toybox-include "$GITHUB_WORKSPACE/dependencies/toybox/include"
@@ -203,6 +221,10 @@ jobs:
         with:
           name: sh4cc-hh3-smoke-not-compiler
           path: artifacts/hh3
+      - uses: actions/download-artifact@v4
+        with:
+          name: sh4cc-bootstrap-reference-edl
+          path: artifacts/reference
       - name: Execute GCC-built apps and original sh4cc SH4 opcodes in RuK
         shell: bash
         run: |
@@ -215,7 +237,10 @@ jobs:
             --ruk dependencies/ruk \
             --edl artifacts/edl/sh4cc_target_smoke.edl \
             --hh3 artifacts/hh3/sh4cc-smoke.hh3 \
-            --raw artifacts/encoder/sh4cc-raw-sh4be.bin
+            --raw artifacts/encoder/sh4cc-raw-sh4be.bin \
+            --compiler-edl artifacts/edl/sh4cc.edl \
+            --source-file tests/sh4cc_bootstrap_input.c \
+            --host-reference artifacts/reference/result.edl
       - uses: actions/upload-artifact@v4
         with:
           name: sh4cc-native-encoder-ruk-probe
