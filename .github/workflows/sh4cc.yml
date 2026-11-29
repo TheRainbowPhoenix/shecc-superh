@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sh4cc-targets-${{ github.ref }}
+  group: sh4cc-targets-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
