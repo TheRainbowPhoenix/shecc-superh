@@ -1,13 +1,13 @@
 /*
  * Experimental shecc VIR-to-SH4 EDL backend.
  *
- * The stage-0 host compiler supplies fully optimized, verified SSA graphs.
- * This backend intentionally spills each SSA value to an SH4 stack slot.
- * Only no-argument int main(void), no calls or global variables, is accepted
- * until the native ABI and general register allocator are implemented.
+ * The stage-0 host compiler supplies fully optimized, verified SSA graphs. This
+ * backend intentionally spills each SSA value to an SH4 stack slot. Only
+ * no-argument int main(void), no calls or global variables, is accepted until
+ * the native ABI and general register allocator are implemented.
  *
- * Unlike the separate sh4cc bootstrap, this path uses shecc's real lexer,
- * C parser, SCCP/GVN/DCE/loop optimizers and verified VIR graph.
+ * Unlike the separate sh4cc bootstrap, this path uses shecc's real lexer, C
+ * parser, SCCP/GVN/DCE/loop optimizers and verified VIR graph.
  */
 #include "bootstrap.c"
 #include "formats.c"
@@ -37,9 +37,8 @@ static sh4_vir_state_t sh4_vir_state;
 
 static int sh4_vir_supported_type(vir_type_t type)
 {
-    return type == VIR_TYPE_I1 || type == VIR_TYPE_I8 ||
-           type == VIR_TYPE_I16 || type == VIR_TYPE_I32 ||
-           type == VIR_TYPE_PTR;
+    return type == VIR_TYPE_I1 || type == VIR_TYPE_I8 || type == VIR_TYPE_I16 ||
+           type == VIR_TYPE_I32 || type == VIR_TYPE_PTR;
 }
 
 static int sh4_vir_add_fixup(sh4_vir_state_t *s, int site, int target)
@@ -78,7 +77,7 @@ static void sh4_vir_load_slot(sh4_vir_state_t *s, int slot)
     sh4cc_compiler *c = &s->code;
 
     if (slot >= 0 && slot < 16) {
-        sc_emit(c, (uint16_t)(0x50e0u | slot));
+        sc_emit(c, (uint16_t) (0x50e0u | slot));
         return;
     }
     sh4_vir_address(s, slot);
@@ -90,7 +89,7 @@ static void sh4_vir_store_slot(sh4_vir_state_t *s, int slot)
     sh4cc_compiler *c = &s->code;
 
     if (slot >= 0 && slot < 16) {
-        sc_emit(c, (uint16_t)(0x1e00u | slot));
+        sc_emit(c, (uint16_t) (0x1e00u | slot));
         return;
     }
     sh4_vir_address(s, slot);
@@ -104,7 +103,7 @@ static bool sh4_vir_inline_constant(const vir_value_t *v)
 
     if (!v || v->opcode != VIR_OP_CONST)
         return false;
-    value = (uint32_t)v->constant;
+    value = (uint32_t) v->constant;
     return value <= 127u || value >= 0xffffff80u;
 }
 
@@ -115,7 +114,7 @@ static void sh4_vir_load(sh4_vir_state_t *s, const vir_value_t *value)
         return;
     }
     if (sh4_vir_inline_constant(value)) {
-        sc_const(&s->code, (uint32_t)value->constant);
+        sc_const(&s->code, (uint32_t) value->constant);
         return;
     }
     sh4_vir_load_slot(s, value->id);
@@ -154,8 +153,10 @@ static void sh4_vir_epilogue(sh4_vir_state_t *s)
 }
 
 /* Patch one short SH4 conditional branch (BF/BT, PC+4 relative). */
-static void sh4_vir_patch8(sh4cc_compiler *c, int site,
-                           uint16_t opcode, int target)
+static void sh4_vir_patch8(sh4cc_compiler *c,
+                           int site,
+                           uint16_t opcode,
+                           int target)
 {
     int delta = target - site - 2;
 
@@ -163,21 +164,21 @@ static void sh4_vir_patch8(sh4cc_compiler *c, int site,
         sc_fail(c, "SH4 conditional branch exceeds 256 byte range");
         return;
     }
-    c->words[site] = (uint16_t)(opcode | (delta & 255));
+    c->words[site] = (uint16_t) (opcode | (delta & 255));
 }
 
 /* Software restoring division, 32 iterations, no FPU or runtime helper.
  *
- * Input: R4 = dividend, R5 = divisor. R0/R1 are free for signs.
- * Work:  R2 = 33rd remainder bit, R3 = quotient,
+ * Input: R4 = dividend, R5 = divisor. R0/R1 are free for signs. Work: R2 = 33rd
+ * remainder bit, R3 = quotient,
  *        R6 = remainder, R7 = iteration count.
  * Result: R0 = quotient or remainder, as requested.
  *
  * The overflow bit from ROTCL is essential when the divisor has its high bit
  * set: a 33-bit remainder may be >= divisor even if its low 32 bits are not.
  * Both INT_MIN's unsigned magnitude and signed remainder rules are handled
- * without negating a signed C int in the host compiler.
- * Division by zero, like C, is not specified by this backend.
+ * without negating a signed C int in the host compiler. Division by zero, like
+ * C, is not specified by this backend.
  */
 static void sh4_vir_divide(sh4cc_compiler *c, vir_opcode_t op)
 {
@@ -189,22 +190,22 @@ static void sh4_vir_divide(sh4cc_compiler *c, vir_opcode_t op)
 
     if (signed_div) {
         sc_emit(c, sh4_mov_imm8(0, 0)); /* R0: dividend negative flag */
-        sc_emit(c, 0x4411);            /* cmp/pz R4 */
-        skip_num = sc_emit(c, 0x8900); /* bt positive */
+        sc_emit(c, 0x4411);             /* cmp/pz R4 */
+        skip_num = sc_emit(c, 0x8900);  /* bt positive */
         sc_emit(c, sh4_mov_imm8(0, 1));
-        sc_emit(c, 0x644b);            /* neg R4,R4 */
+        sc_emit(c, 0x644b); /* neg R4,R4 */
         sh4_vir_patch8(c, skip_num, 0x8900, c->length);
 
         sc_emit(c, sh4_mov_imm8(1, 0)); /* R1: divisor negative flag */
-        sc_emit(c, 0x4511);            /* cmp/pz R5 */
+        sc_emit(c, 0x4511);             /* cmp/pz R5 */
         skip_den = sc_emit(c, 0x8900);
         sc_emit(c, sh4_mov_imm8(1, 1));
-        sc_emit(c, 0x655b);            /* neg R5,R5 */
+        sc_emit(c, 0x655b); /* neg R5,R5 */
         sh4_vir_patch8(c, skip_den, 0x8900, c->length);
     }
-    sc_emit(c, sh4_mov_imm8(3, 0));   /* unsigned quotient */
-    sc_emit(c, sh4_mov_imm8(6, 0));   /* unsigned remainder */
-    sc_emit(c, sh4_mov_imm8(7, 32));  /* bit count */
+    sc_emit(c, sh4_mov_imm8(3, 0));  /* unsigned quotient */
+    sc_emit(c, sh4_mov_imm8(6, 0));  /* unsigned remainder */
+    sc_emit(c, sh4_mov_imm8(7, 32)); /* bit count */
 
     loop = c->length;
     sc_emit(c, 0x4400); /* shll R4: dividend's next top bit enters T */
@@ -212,8 +213,8 @@ static void sh4_vir_divide(sh4cc_compiler *c, vir_opcode_t op)
     sc_emit(c, 0x0229); /* movt R2: overflow of 33-bit remainder */
     sc_emit(c, 0x4300); /* shll R3: prepare next quotient bit */
     sc_emit(c, 0x3652); /* cmp/hs R5,R6: unsigned remainder >= divisor */
-    compare_pass = sc_emit(c, 0x8900); /* bt subtract */
-    sc_emit(c, 0x2228);                /* tst R2,R2 */
+    compare_pass = sc_emit(c, 0x8900);  /* bt subtract */
+    sc_emit(c, 0x2228);                 /* tst R2,R2 */
     overflow_pass = sc_emit(c, 0x8b00); /* bf subtract if 33rd bit */
     skip_sub = sc_bra(c, -1);
     sub_at = c->length;
@@ -246,11 +247,11 @@ static void sh4_vir_divide(sh4cc_compiler *c, vir_opcode_t op)
     sc_emit(c, sh4_mov_rr(modulo ? 6 : 3, 0));
 }
 
-/* Select single-word SH4 immediate forms instead of a spilled second input.
- * No T-bit state crosses operations: every comparison consumes its result
- * immediately with MOVT and stores the boolean SSA value. */
-static bool sh4_vir_binary_immediate(sh4_vir_state_t *s,
-                                     const vir_value_t *v)
+/* Select single-word SH4 immediate forms instead of a spilled second input. No
+ * T-bit state crosses operations: every comparison consumes its result
+ * immediately with MOVT and stores the boolean SSA value.
+ */
+static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
 {
     sh4cc_compiler *c = &s->code;
     uint32_t u;
@@ -258,32 +259,31 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s,
 
     if (!v->op1 || v->op1->opcode != VIR_OP_CONST)
         return false;
-    u = (uint32_t)v->op1->constant;
-    signed_value = (int32_t)u;
+    u = (uint32_t) v->op1->constant;
+    signed_value = (int32_t) u;
     if (v->opcode == VIR_OP_ADD || v->opcode == VIR_OP_SUB) {
         delta = v->opcode == VIR_OP_ADD ? signed_value : -signed_value;
         if (delta < -128 || delta > 127)
             return false;
         sh4_vir_load(s, v->op0);
-        sc_emit(c, sh4_add_imm8(0, (int)delta));
+        sc_emit(c, sh4_add_imm8(0, (int) delta));
         return true;
     }
-    if (v->opcode == VIR_OP_EQ && signed_value >= -128 &&
-        signed_value <= 127) {
+    if (v->opcode == VIR_OP_EQ && signed_value >= -128 && signed_value <= 127) {
         sh4_vir_load(s, v->op0);
-        sc_emit(c, (uint16_t)(0x8800u | (u & 255u))); /* cmp/eq #imm,r0 */
-        sc_emit(c, 0x0029); /* movt r0 */
+        sc_emit(c, (uint16_t) (0x8800u | (u & 255u))); /* cmp/eq #imm,r0 */
+        sc_emit(c, 0x0029);                            /* movt r0 */
         return true;
     }
     if (u > 255u)
         return false;
     if (v->opcode == VIR_OP_BITAND || v->opcode == VIR_OP_BITOR ||
         v->opcode == VIR_OP_BITXOR) {
-        uint16_t opcode = v->opcode == VIR_OP_BITAND ? 0xc900u
+        uint16_t opcode = v->opcode == VIR_OP_BITAND  ? 0xc900u
                           : v->opcode == VIR_OP_BITOR ? 0xcb00u
-                                                       : 0xca00u;
+                                                      : 0xca00u;
         sh4_vir_load(s, v->op0);
-        sc_emit(c, (uint16_t)(opcode | u));
+        sc_emit(c, (uint16_t) (opcode | u));
         return true;
     }
     return false;
@@ -309,7 +309,7 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
 
     switch (v->opcode) {
     case VIR_OP_CONST:
-        sc_const(c, (uint32_t)v->constant);
+        sc_const(c, (uint32_t) v->constant);
         break;
     case VIR_OP_STACK_ADDR:
         if (!v->addr || v->addr->kind != VIR_ADDRESS_STACK ||
@@ -317,7 +317,7 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
             sc_fail(c, "invalid stack address root");
             return;
         }
-        sh4_vir_address(s, s->stack_root_base + (int)v->addr->slot);
+        sh4_vir_address(s, s->stack_root_base + (int) v->addr->slot);
         sc_emit(c, sh4_mov_rr(2, 0));
         break;
     case VIR_OP_NEG:
@@ -342,8 +342,8 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
             else if (bits != 32 && bits != 0)
                 sc_fail(c, "unsupported VIR sign extension");
         } else if (v->opcode == VIR_OP_ZEXT || v->opcode == VIR_OP_TRUNC) {
-            vir_type_t narrow = v->opcode == VIR_OP_ZEXT
-                                     ? v->op0->type : v->type;
+            vir_type_t narrow =
+                v->opcode == VIR_OP_ZEXT ? v->op0->type : v->type;
 
             if (narrow == VIR_TYPE_I1)
                 sc_emit(c, 0xc901); /* and #1,r0 */
@@ -443,7 +443,8 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
 }
 
 /* Store each SSA edge argument to a staging slot first, so parallel phi copies
- * cannot overwrite a source value needed by a later edge argument. */
+ * cannot overwrite a source value needed by a later edge argument.
+ */
 static void sh4_vir_edge_copies(sh4_vir_state_t *s, const vir_edge_t *edge)
 {
     const vir_value_t *param;
@@ -452,8 +453,7 @@ static void sh4_vir_edge_copies(sh4_vir_state_t *s, const vir_edge_t *edge)
         sc_fail(&s->code, "missing VIR control-flow edge");
         return;
     }
-    if (edge->arg_count < 0 ||
-        edge->arg_count > SH4_VIR_MAX_VALUES) {
+    if (edge->arg_count < 0 || edge->arg_count > SH4_VIR_MAX_VALUES) {
         sc_fail(&s->code, "too many VIR edge arguments");
         return;
     }
@@ -527,7 +527,8 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
         break;
     case VIR_TERM_BRANCH: {
         int false_here;
-        if (!block->branch_condition || !block->true_edge || !block->false_edge) {
+        if (!block->branch_condition || !block->true_edge ||
+            !block->false_edge) {
             sc_fail(c, "VIR branch lacks condition or successors");
             return;
         }
@@ -545,16 +546,17 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
 
 static int sh4_vir_compile(const vir_function_t *graph,
                            const vir_call_signature_t *signature,
-                           const char *command, unsigned char *output,
-                           size_t capacity, size_t *written,
+                           const char *command,
+                           unsigned char *output,
+                           size_t capacity,
+                           size_t *written,
                            const char **error)
 {
     sh4_vir_state_t *s = &sh4_vir_state;
     int highest_root = 0, biggest_phi = 0;
 
     if (!graph || !signature || signature->param_count != 0 ||
-        signature->result.type != VIR_TYPE_I32 ||
-        graph->next_value_id <= 0 ||
+        signature->result.type != VIR_TYPE_I32 || graph->next_value_id <= 0 ||
         graph->next_value_id >= SH4_VIR_MAX_VALUES) {
         *error = "VIR backend requires small int main(void) without arguments";
         return -1;
@@ -572,8 +574,8 @@ static int sh4_vir_compile(const vir_function_t *graph,
         }
         for (const vir_value_t *v = b->head; v; v = v->next)
             if (v->opcode == VIR_OP_STACK_ADDR && v->addr &&
-                (int)v->addr->slot >= highest_root)
-                highest_root = (int)v->addr->slot + 1;
+                (int) v->addr->slot >= highest_root)
+                highest_root = (int) v->addr->slot + 1;
         if (b->param_count > biggest_phi)
             biggest_phi = b->param_count;
     }

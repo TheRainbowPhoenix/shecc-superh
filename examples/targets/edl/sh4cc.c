@@ -107,14 +107,13 @@ int edl_main(const struct edl_api *api)
         write_message(sh, "sh4cc: choose .edl, .hh3 or .exe output\n");
         return 2;
     }
-    if (sh4cc_compile(source_bytes, (size_t) input_length,
-                      sc_eq(target, "edl") ? filename_command(outpath)
-                                           : "compiled",
-                      intermediate, sizeof(intermediate),
-                      &intermediate_length, &error) != 0 ||
-        sh4cc_transcode(intermediate, intermediate_length, target,
-                        output_bytes, sizeof(output_bytes),
-                        &binary_length, &error) != 0) {
+    if (sh4cc_compile(
+            source_bytes, (size_t) input_length,
+            sc_eq(target, "edl") ? filename_command(outpath) : "compiled",
+            intermediate, sizeof(intermediate), &intermediate_length,
+            &error) != 0 ||
+        sh4cc_transcode(intermediate, intermediate_length, target, output_bytes,
+                        sizeof(output_bytes), &binary_length, &error) != 0) {
         write_message(sh, "sh4cc: compile error: ");
         write_message(sh, error ? error : "unknown");
         write_message(sh, "\n");

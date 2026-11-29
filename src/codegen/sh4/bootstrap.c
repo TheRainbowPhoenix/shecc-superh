@@ -8,9 +8,8 @@
  *
  * Supported: int main(void), up to 16 local ints, integer constants,
  * assignments, + - * & | ^, == != < <= > >=, unary +/-/!/~, if/else, while,
- * for, blocks, volatile int local storage, and return.
- * Not supported: pointers, functions, arrays, calls,
- * printf, division,
+ * for, blocks, volatile int local storage, and return. Not supported: pointers,
+ * functions, arrays, calls, printf, division,
  * preprocessing, floats, shifts, short-circuit &&/||, switch or ABI imports.
  *
  * Code uses only integer SH4A-NOFPU instructions and a 64-byte local frame.

@@ -52,12 +52,11 @@ int main(int argc, char **argv)
         return 1;
     }
     fclose(file);
-    if (sh4cc_compile(input, (size_t) length,
-                      argc == 4 ? argv[3] : "compiled",
-                      intermediate, sizeof(intermediate),
-                      &source_size, &message) != 0 ||
-        sh4cc_transcode(intermediate, source_size, target,
-                        image, sizeof(image), &produced, &message) != 0) {
+    if (sh4cc_compile(input, (size_t) length, argc == 4 ? argv[3] : "compiled",
+                      intermediate, sizeof(intermediate), &source_size,
+                      &message) != 0 ||
+        sh4cc_transcode(intermediate, source_size, target, image, sizeof(image),
+                        &produced, &message) != 0) {
         fprintf(stderr, "sh4cc bootstrap: %s\n",
                 message ? message : "unknown error");
         return 1;

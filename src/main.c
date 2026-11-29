@@ -49,8 +49,9 @@
 /* Target-specific machine code generation. */
 #include "codegen/codegen.c"
 
-/* Optional stage-0 SH4 backend; this path consumes the real optimized VIR
- * graph without changing shecc's existing multi-target bootstrap builds. */
+/* Optional stage-0 SH4 backend; this path consumes the real optimized VIR graph
+ * without changing shecc's existing multi-target bootstrap builds.
+ */
 #if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
 #include "codegen/sh4/vir.c"
 #endif
@@ -354,8 +355,7 @@ int main(int argc, char *argv[])
 
     for (int i = 1; i < argc; i++) {
 #if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
-        if (!strcmp(argv[i], "--sh4-edl") ||
-            !strcmp(argv[i], "--sh4-out")) {
+        if (!strcmp(argv[i], "--sh4-edl") || !strcmp(argv[i], "--sh4-out")) {
             sh4_edl = true;
             continue;
         }
@@ -574,8 +574,7 @@ int main(int argc, char *argv[])
         {
             size_t converted_size = 0;
             if (sh4cc_transcode(image, produced, target, converted,
-                                sizeof(converted), &converted_size,
-                                &message))
+                                sizeof(converted), &converted_size, &message))
                 fatal(message ? message : "SH4 target packaging failed");
             produced = converted_size;
         }
