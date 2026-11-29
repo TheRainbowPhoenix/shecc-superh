@@ -327,6 +327,10 @@ jobs:
           path: artifacts/hh3
       - uses: actions/download-artifact@v4
         with:
+          name: sh4cc-compiled-hh3-and-ntos
+          path: artifacts/compiled
+      - uses: actions/download-artifact@v4
+        with:
           name: sh4cc-benchmark-generated-edl
           path: artifacts/bench-host
       - uses: actions/download-artifact@v4
@@ -358,7 +362,11 @@ jobs:
             --source-file tests/sh4cc_bootstrap_input.c \
             --host-reference artifacts/reference/result.edl \
             --vir-o0 artifacts/vir/vir-o0.edl \
-            --vir-o2 artifacts/vir/vir-o2.edl
+            --vir-o2 artifacts/vir/vir-o2.edl \
+            --generated-hh3 artifacts/compiled/result.hh3 \
+            --generated-hh3 artifacts/compiled/virtest.hh3 \
+            --generated-exe artifacts/compiled/RESULT.EXE \
+            --generated-exe artifacts/compiled/VIRTEST.EXE
       - name: Run benchmark corpus in RuK and report GCC comparisons
         shell: bash
         run: |
