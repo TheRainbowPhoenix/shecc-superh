@@ -204,7 +204,7 @@ static int sc_emit(sh4cc_compiler *c, uint16_t word)
     int at = c->length;
     if (at >= SH4CC_MAX_CODE) {
         sc_fail(c, "SH4 code exceeds instruction budget");
-        return at;
+        return -1;
     }
     c->words[at] = word;
     c->length++;
@@ -427,7 +427,7 @@ static int sc_bra(sh4cc_compiler *c, int target)
 {
     int pos = sc_emit(c, 0xa000);
     sc_emit(c, 0x0009); /* delay slot */
-    if (target >= 0) {
+    if (target >= 0 && pos >= 0) {
         int distance = target - pos - 2; /* PC+4, in halfwords */
         if (distance < -2048 || distance > 2047)
             sc_fail(c, "SH4 branch exceeds 4 KiB");
@@ -772,10 +772,10 @@ int sh4cc_compile(const char *source, size_t length, const char *command,
     sc_statement(&c,0);
     if (c.token != T_END)
         sc_fail(&c,"unexpected tokens after main()");
-    if (!c.has_return) {
-        sc_const(&c,0);
-        sc_epilogue(&c);
-    }
+    /* There may be a path that bypasses a source-level return. Always end
+     * with a defined zero return; unreachable tails are harmless. */
+    sc_const(&c,0);
+    sc_epilogue(&c);
     if (c.error) {
         *message=c.error;
         return -1;
