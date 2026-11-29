@@ -108,7 +108,8 @@ def run_encoder_test(root, path):
 
 
 
-def run_bootstrap_compiler(root, compiler_edl, source_file, reference=None):
+def run_bootstrap_compiler(root, compiler_edl, source_file, reference=None,
+                           host_hh3=None, host_exe=None):
     """GCC-built sh4cc.edl must compile C INSIDE the RuK SH4 machine.
 
     The stock RuK ewxord HLE has read and console services but returns -1 for
@@ -180,6 +181,32 @@ def run_bootstrap_compiler(root, compiler_edl, source_file, reference=None):
             "program_return": result,
             "matches_host_compiler": bool(reference),
             "console": outlog.getvalue().strip()}))
+        # Prove the same GCC-built on-device sh4cc.edl can write native HH3
+        # and NTOS PE, not merely that the host compiler can transcode them.
+        for name, reference_file, execute in (
+                ("result.hh3", host_hh3, run_generated_hh3),
+                ("RESULT.EXE", host_exe, run_generated_ntos_raw)):
+            log = io.StringIO()
+            another = EXWord()
+            services = WritableToyboxEDL(
+                another, directory, compiler_edl, script="source.c",
+                args=(name,), output=log)
+            symbols = run_edl(another, compiler_edl, services)
+            rc, steps, _ = run(another, services, symbols, 2500000)
+            target_file = directory / name
+            assert rc == 0 and target_file.is_file(), (
+                f"sh4cc.edl failed producing {name}: "
+                f"{rc} {log.getvalue()!r}")
+            if reference_file:
+                assert target_file.read_bytes() == reference_file.read_bytes(), (
+                    f"On-device generated {name} differs from host compiler")
+            execute(root, target_file, 8)
+            print(json.dumps({
+                "target": "ondevice-compiler-output", "file": name,
+                "status": "PASS", "compiler_steps": steps,
+                "bytes": target_file.stat().st_size,
+                "matches_host": bool(reference_file)}))
+
 
 
 
@@ -287,6 +314,8 @@ def main():
                         help="GCC-built Toybox sh4cc.edl")
     parser.add_argument("--source-file", type=Path,
                         help="C test input, compiled inside RuK")
+    parser.add_argument("--host-hh3", type=Path)
+    parser.add_argument("--host-exe", type=Path)
     parser.add_argument("--host-reference", type=Path,
                         help="Optional byte-identical output from host bootstrap")
     args = parser.parse_args()
@@ -313,7 +342,9 @@ def main():
             parser.error("--compiler-edl requires --source-file")
         run_bootstrap_compiler(args.ruk.resolve(), args.compiler_edl.resolve(),
                                args.source_file.resolve(),
-                               args.host_reference.resolve() if args.host_reference else None)
+                               args.host_reference.resolve() if args.host_reference else None,
+                               args.host_hh3.resolve() if args.host_hh3 else None,
+                               args.host_exe.resolve() if args.host_exe else None)
 
 
 if __name__ == "__main__":
