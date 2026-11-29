@@ -1,6 +1,6 @@
 int main(void)
 {
-    int n = 17;
+    volatile int n = 17;
     int acc = 1;
     while (n > 0) {
         acc = acc + 3;
