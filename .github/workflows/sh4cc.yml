@@ -203,11 +203,21 @@ jobs:
         with:
           name: sh4cc-hh3-smoke-not-compiler
           path: artifacts/hh3
-      - name: Execute EDL with Toybox HLE and HH3 arithmetic in RuK
+      - name: Execute GCC-built apps and original sh4cc SH4 opcodes in RuK
         shell: bash
         run: |
           set -euo pipefail
+          cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic \
+            tests/sh4cc_emit_ruk_probe.c -o /tmp/sh4cc-emit-ruk-probe
+          mkdir -p artifacts/encoder
+          /tmp/sh4cc-emit-ruk-probe artifacts/encoder/sh4cc-raw-sh4be.bin
           python3 tests/sh4cc_ruk_integration.py \
             --ruk dependencies/ruk \
             --edl artifacts/edl/sh4cc_target_smoke.edl \
-            --hh3 artifacts/hh3/sh4cc-smoke.hh3
+            --hh3 artifacts/hh3/sh4cc-smoke.hh3 \
+            --raw artifacts/encoder/sh4cc-raw-sh4be.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-native-encoder-ruk-probe
+          path: artifacts/encoder/
+          if-no-files-found: error
