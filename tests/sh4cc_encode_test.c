@@ -1,6 +1,6 @@
-#include "../src/codegen/sh4/encode.h"
 #include <assert.h>
 #include <string.h>
+#include "../src/codegen/sh4/encode.h"
 
 int main(void)
 {

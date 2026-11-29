@@ -1,99 +1,100 @@
-/* Native EX-word Toybox shell compiler applet.
+/*
+ * Native EX-word Toybox shell compiler applet.
  *
- * Built with GCC SH4A-NOFPU during bootstrap; the code it emits is NOT
- * produced by shecc's VIR optimizer yet. We deliberately keep shell host
- * access behind shell_api rather than depending on newlib filesystem calls.
+ * Built with GCC SH4A-NOFPU during bootstrap; the code it emits is NOT produced
+ * by shecc's VIR optimizer yet. We deliberately keep shell host access behind
+ * shell_api rather than depending on newlib filesystem calls.
  */
+#include "../../../src/codegen/sh4/bootstrap.c"
 #include "shell_api.h"
 #include "shell_format.h"
-#include "../../../src/codegen/sh4/bootstrap.c"
 
-__attribute__((used,section(".edl.cmd"),aligned(4)))
-const struct shell_manifest shell_commands = {
-    .magic=SHELL_MANIFEST_MAGIC,
-    .version=SHELL_MANIFEST_VERSION,
-    .count=1,
-    .names={"sh4cc"}
-};
+__attribute__((used, section(".edl.cmd"), aligned(4)))
+const struct shell_manifest shell_commands = {.magic = SHELL_MANIFEST_MAGIC,
+                                              .version = SHELL_MANIFEST_VERSION,
+                                              .count = 1,
+                                              .names = {"sh4cc"}};
 
 EDL_METADATA const struct edl_metadata sh4cc_meta = {
-    .magic=EDL_ABI_MAGIC,
-    .version=EDL_ABI_VERSION,
-    .title="SH4CC bootstrap",
-    .description="Experimental small C subset compiler for SH4A"
-};
+    .magic = EDL_ABI_MAGIC,
+    .version = EDL_ABI_VERSION,
+    .title = "SH4CC bootstrap",
+    .description = "Experimental small C subset compiler for SH4A"};
 
-static char source_bytes[SH4CC_MAX_SOURCE+1];
+static char source_bytes[SH4CC_MAX_SOURCE + 1];
 static unsigned char output_bytes[SH4CC_IMAGE_LIMIT];
 
-static void write_message(const struct shell_api *sh,const char *message)
+static void write_message(const struct shell_api *sh, const char *message)
 {
-    unsigned n=0;
+    unsigned n = 0;
     while (message[n])
         n++;
-    sh->console_write(message,n);
+    sh->console_write(message, n);
 }
 
 static const char *filename_command(const char *path)
 {
-    const char *start=path;
-    const char *p=path;
+    const char *start = path;
+    const char *p = path;
     static char command[16];
-    unsigned n=0;
+    unsigned n = 0;
     while (*p) {
-        if (*p=='/' || *p=='\\')
-            start=p+1;
+        if (*p == '/' || *p == '\\')
+            start = p + 1;
         p++;
     }
-    p=start;
-    while (*p && *p!='.') {
-        if (n>=15)
+    p = start;
+    while (*p && *p != '.') {
+        if (n >= 15)
             return "";
-        command[n++]=*p++;
+        command[n++] = *p++;
     }
-    command[n]=0;
+    command[n] = 0;
     return command;
 }
 
 int edl_main(const struct edl_api *api)
 {
-    const struct shell_api *sh=shell_from_edl(api);
-    char inpath[EDL_PATH_MAX],outpath[EDL_PATH_MAX];
+    const struct shell_api *sh = shell_from_edl(api);
+    char inpath[EDL_PATH_MAX], outpath[EDL_PATH_MAX];
     int input_length;
-    size_t binary_length=0;
-    const char *error=NULL;
-    if (!sh) return 2;
-    if (sh->argc!=3) {
-        write_message(sh,"usage: sh4cc SOURCE.c OUTPUT.edl\n");
+    size_t binary_length = 0;
+    const char *error = NULL;
+    if (!sh)
+        return 2;
+    if (sh->argc != 3) {
+        write_message(sh, "usage: sh4cc SOURCE.c OUTPUT.edl\n");
         return 2;
     }
-    if (sh->resolve_path(sh->argv[1],inpath)<0 ||
-        sh->resolve_path(sh->argv[2],outpath)<0) {
-        write_message(sh,"sh4cc: invalid input/output path\n");
+    if (sh->resolve_path(sh->argv[1], inpath) < 0 ||
+        sh->resolve_path(sh->argv[2], outpath) < 0) {
+        write_message(sh, "sh4cc: invalid input/output path\n");
         return 1;
     }
-    input_length=sh->file_size(inpath);
-    if (input_length<=0 || input_length>SH4CC_MAX_SOURCE) {
-        write_message(sh,"sh4cc: source missing or too large (16 KiB max)\n");
+    input_length = sh->file_size(inpath);
+    if (input_length <= 0 || input_length > SH4CC_MAX_SOURCE) {
+        write_message(sh, "sh4cc: source missing or too large (16 KiB max)\n");
         return 1;
     }
-    if (sh->edl.read(inpath,0,source_bytes,(unsigned)input_length)!=input_length) {
-        write_message(sh,"sh4cc: unable to read C source\n");
+    if (sh->edl.read(inpath, 0, source_bytes, (unsigned) input_length) !=
+        input_length) {
+        write_message(sh, "sh4cc: unable to read C source\n");
         return 1;
     }
-    if (sh4cc_compile(source_bytes,(size_t)input_length,
-                      filename_command(outpath),output_bytes,
-                      sizeof(output_bytes),&binary_length,&error)!=0) {
-        write_message(sh,"sh4cc: compile error: ");
-        write_message(sh,error?error:"unknown");
-        write_message(sh,"\n");
+    if (sh4cc_compile(source_bytes, (size_t) input_length,
+                      filename_command(outpath), output_bytes,
+                      sizeof(output_bytes), &binary_length, &error) != 0) {
+        write_message(sh, "sh4cc: compile error: ");
+        write_message(sh, error ? error : "unknown");
+        write_message(sh, "\n");
         return 1;
     }
-    if (sh->file_write(outpath,0,output_bytes,(unsigned)binary_length,
-                       SHELL_WRITE_CREATE|SHELL_WRITE_TRUNC)!=(int)binary_length) {
-        write_message(sh,"sh4cc: failed writing output EDL\n");
+    if (sh->file_write(outpath, 0, output_bytes, (unsigned) binary_length,
+                       SHELL_WRITE_CREATE | SHELL_WRITE_TRUNC) !=
+        (int) binary_length) {
+        write_message(sh, "sh4cc: failed writing output EDL\n");
         return 1;
     }
-    write_message(sh,"sh4cc: SH4BE EDL compiled successfully\n");
+    write_message(sh, "sh4cc: SH4BE EDL compiled successfully\n");
     return 0;
 }

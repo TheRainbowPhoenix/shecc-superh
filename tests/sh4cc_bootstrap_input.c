@@ -1,5 +1,6 @@
-/* Integer-only C source compiled ON DEVICE by sh4cc.edl.
- * Expected return: 0+2+4+1+1 = 8.
+/*
+ * Integer-only C source compiled ON DEVICE by sh4cc.edl. Expected return:
+ * 0+2+4+1+1 = 8.
  */
 int main(void)
 {
