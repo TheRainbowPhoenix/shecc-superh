@@ -157,6 +157,17 @@ deps := $(OBJS:%.o=%.o.d) $(SAN_OBJS:%.o=%.o.d)
 
 all: config bootstrap
 
+# Host-only experimental SH4 EDL path. It consumes shecc's optimized SSA graph
+# but keeps the established ARM/AArch64/RV32/x64 bootstrap unchanged.
+.PHONY: sh4-vir
+sh4-vir: $(OUT)/shecc-sh4-vir
+
+$(OUT)/shecc-sh4-vir: src/main.c src/codegen/sh4/vir.c \
+        src/codegen/sh4/bootstrap.c src/codegen/sh4/encode.h \
+        $(OUT)/libc.inc config
+	$(CC) $(CFLAGS) -DSH4CC_VIR_EXPERIMENT src/main.c -o $@
+
+
 # Both goals carry the flags, because a target-specific variable reaches only
 # that target and its prerequisites: "make check-sanitizer" on its own would
 # otherwise build $(SAN_OBJS) with the ordinary CFLAGS and run the suite against
