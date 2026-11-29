@@ -107,21 +107,108 @@ def run_encoder_test(root, path):
     raise AssertionError(f"Native SH4 encoder probe did not return: PC={cpu.pc:#x}")
 
 
+
+def run_bootstrap_compiler(root, compiler_edl, source_file, reference=None):
+    """GCC-built sh4cc.edl must compile C INSIDE the RuK SH4 machine.
+
+    The stock RuK ewxord HLE has read and console services but returns -1 for
+    file_write. This test supplies only that sandboxed host operation, matching
+    Toybox's documented shell_api. No host-side C compilation is substituted.
+    """
+    import tempfile
+    from ruk.exword import EXWord
+    from ruk.jcore.edl import EDLImage, run_edl
+    from ruk.jcore.edl_hle import EDLServices
+    from run_edl import run
+
+    class WritableToyboxEDL(EDLServices):
+        def invoke(self, name):
+            if name == "file_write":
+                addr, offset, buf, length, flags = (
+                    self.arg(0), self.arg(1), self.arg(2),
+                    self.arg(3), self.arg(4))
+                if length > 16384 or flags & ~3:
+                    return -1
+                try:
+                    file_path = self.native_path(self.cstring(addr))
+                    if not file_path.parent.is_dir():
+                        return -1
+                    if not file_path.exists() and not (flags & 1):
+                        return -1
+                    mode = "wb" if flags & 2 else ("r+b" if file_path.exists() else "wb")
+                    with file_path.open(mode) as f:
+                        f.seek(offset)
+                        f.write(self.read(buf, length))
+                    return length
+                except (OSError, ValueError):
+                    return -1
+            return super().invoke(name)
+
+    with tempfile.TemporaryDirectory(prefix="sh4cc-ruk-") as temp:
+        directory = Path(temp)
+        path = directory / "source.c"
+        path.write_bytes(source_file.read_bytes())
+        output = directory / "result.edl"
+        outlog = io.StringIO()
+        machine = EXWord()
+        services = WritableToyboxEDL(
+            machine, directory, compiler_edl,
+            script="source.c", args=("result.edl",), output=outlog)
+        symbols = run_edl(machine, compiler_edl, services)
+        rc, steps, _ = run(machine, services, symbols, 2500000)
+        assert rc == 0, (
+            f"sh4cc.edl failed, rc={rc}; console={outlog.getvalue()!r}")
+        assert output.is_file(), "C compiler did not create output EDL"
+        assert "compiled successfully" in outlog.getvalue(), outlog.getvalue()
+        data = output.read_bytes()
+        EDLImage(data)  # independently validate runtime relocation structures
+        if reference:
+            assert data == reference.read_bytes(), (
+                "Host and GCC-built on-device compiler produced different ELF bytes")
+        # Run the freshly generated SH4 instructions in a different RuK machine.
+        run_machine = EXWord()
+        run_services = EDLServices(run_machine, directory, output, output=io.StringIO())
+        run_symbols = run_edl(run_machine, output, run_services)
+        result, guest_steps, _ = run(run_machine, run_services, run_symbols, 100000)
+        assert result == 8, (
+            f"generated main() returned {result}, expected 8; "
+            f"guest steps={guest_steps}")
+        print(json.dumps({
+            "target": "gcc-sh4cc-edl-to-generated-edl",
+            "status": "PASS", "compiler_instructions": steps,
+            "program_instructions": guest_steps, "output_bytes": len(data),
+            "program_return": result,
+            "matches_host_compiler": bool(reference),
+            "console": outlog.getvalue().strip()}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ruk", type=Path, required=True)
     parser.add_argument("--edl", type=Path)
     parser.add_argument("--hh3", type=Path)
     parser.add_argument("--raw", type=Path, help="Raw code emitted by sh4cc SH4 encoder")
+    parser.add_argument("--compiler-edl", type=Path,
+                        help="GCC-built Toybox sh4cc.edl")
+    parser.add_argument("--source-file", type=Path,
+                        help="C test input, compiled inside RuK")
+    parser.add_argument("--host-reference", type=Path,
+                        help="Optional byte-identical output from host bootstrap")
     args = parser.parse_args()
-    if not args.edl and not args.hh3 and not args.raw:
-        parser.error("Specify --edl, --hh3 or --raw")
+    if not args.edl and not args.hh3 and not args.raw and not args.compiler_edl:
+        parser.error("Specify --edl, --hh3, --raw or --compiler-edl")
     if args.edl:
         run_edl_test(args.ruk.resolve(), args.edl.resolve())
     if args.hh3:
         run_hh3_test(args.ruk.resolve(), args.hh3.resolve())
     if args.raw:
         run_encoder_test(args.ruk.resolve(), args.raw.resolve())
+    if args.compiler_edl:
+        if not args.source_file:
+            parser.error("--compiler-edl requires --source-file")
+        run_bootstrap_compiler(args.ruk.resolve(), args.compiler_edl.resolve(),
+                               args.source_file.resolve(),
+                               args.host_reference.resolve() if args.host_reference else None)
 
 
 if __name__ == "__main__":
