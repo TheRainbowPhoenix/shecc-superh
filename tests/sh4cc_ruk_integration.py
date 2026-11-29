@@ -182,12 +182,37 @@ def run_bootstrap_compiler(root, compiler_edl, source_file, reference=None):
             "console": outlog.getvalue().strip()}))
 
 
+
+def run_vir_edl(root, path, expected):
+    """Exercise machine code lowered from optimized shecc SSA, not GCC."""
+    sys.path.insert(0, str(root))
+    from ruk.exword import EXWord
+    from ruk.jcore.edl import EDLImage, run_edl
+    from ruk.jcore.edl_hle import EDLServices
+    from run_edl import run
+
+    image = EDLImage(path.read_bytes())
+    assert image.segments
+    machine = EXWord()
+    services = EDLServices(machine, path.parent, path, output=io.StringIO())
+    symbols = run_edl(machine, path, services)
+    rc, steps, _ = run(machine, services, symbols, 250000)
+    assert rc == expected, (
+        f"shecc VIR SH4 result {rc}, expected {expected}, "
+        f"steps {steps}, file {path.name}")
+    print(json.dumps({"target": "shecc-vir-sh4", "status": "PASS",
+                      "file": path.name, "instructions": steps,
+                      "code_result": rc, "file_bytes": path.stat().st_size}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ruk", type=Path, required=True)
     parser.add_argument("--edl", type=Path)
     parser.add_argument("--hh3", type=Path)
     parser.add_argument("--raw", type=Path, help="Raw code emitted by sh4cc SH4 encoder")
+    parser.add_argument("--vir-o0", type=Path)
+    parser.add_argument("--vir-o2", type=Path)
     parser.add_argument("--compiler-edl", type=Path,
                         help="GCC-built Toybox sh4cc.edl")
     parser.add_argument("--source-file", type=Path,
@@ -195,7 +220,7 @@ def main():
     parser.add_argument("--host-reference", type=Path,
                         help="Optional byte-identical output from host bootstrap")
     args = parser.parse_args()
-    if not args.edl and not args.hh3 and not args.raw and not args.compiler_edl:
+    if not args.edl and not args.hh3 and not args.raw and not args.compiler_edl and not args.vir_o0 and not args.vir_o2:
         parser.error("Specify --edl, --hh3, --raw or --compiler-edl")
     if args.edl:
         run_edl_test(args.ruk.resolve(), args.edl.resolve())
@@ -203,6 +228,10 @@ def main():
         run_hh3_test(args.ruk.resolve(), args.hh3.resolve())
     if args.raw:
         run_encoder_test(args.ruk.resolve(), args.raw.resolve())
+    if args.vir_o0:
+        run_vir_edl(args.ruk.resolve(), args.vir_o0.resolve(), 40)
+    if args.vir_o2:
+        run_vir_edl(args.ruk.resolve(), args.vir_o2.resolve(), 40)
     if args.compiler_edl:
         if not args.source_file:
             parser.error("--compiler-edl requires --source-file")
