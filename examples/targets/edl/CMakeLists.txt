@@ -20,6 +20,7 @@ set(SH4CC_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/smoke.c" CACHE FILEPATH "Toybox ap
 add_edl(sh4cc_target_smoke "${SH4CC_SOURCE}")
 target_include_directories(sh4cc_target_smoke PRIVATE "${TOYBOX_INCLUDE_DIR}")
 
-# Real GCC-built on-device bootstrap compiler, independent of shecc VIR.
-add_edl(sh4cc "${CMAKE_CURRENT_SOURCE_DIR}/sh4cc.c")
+# Compact advanced on-device SH4 compiler with -O0/-O1/-O2 in its C backend.
+# The older bootstrap source is retained for size/correctness comparisons.
+add_edl(sh4cc "${CMAKE_CURRENT_SOURCE_DIR}/sh4cc_advanced.c")
 target_include_directories(sh4cc PRIVATE "${TOYBOX_INCLUDE_DIR}")
