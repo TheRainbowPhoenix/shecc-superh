@@ -205,12 +205,82 @@ def run_vir_edl(root, path, expected):
                       "code_result": rc, "file_bytes": path.stat().st_size}))
 
 
+
+def run_generated_hh3(root, path, expected):
+    """Execute actual sh4cc-generated HH3 instructions with RuK's HH3 loader."""
+    sys.path.insert(0, str(root))
+    from ruk.classpad import Classpad
+    from ruk.jcore.hh3 import run_hh3
+
+    cp = Classpad(bytes(0x2000000), debug=False, with_bsc=False,
+                  with_cpg=False, with_adc=False)
+    entry = run_hh3(cp, str(path), argv=[path.name], setup_symbols=True)
+    cpu = cp.cpu
+    sentinel = 0x8cffc000
+    cpu.regs["pr"] = sentinel
+    for step in range(100000):
+        if cpu.pc == sentinel:
+            assert cpu.regs[0] == expected, (
+                f"SH4CC HH3 returned {cpu.regs[0]}, expected {expected}")
+            print(json.dumps({"target": "generated-hh3", "status": "PASS",
+                              "file": path.name, "steps": step,
+                              "entry": hex(entry), "result": expected}))
+            return
+        unknown = len(getattr(cpu, "_warned_unknown", ()))
+        cpu.step()
+        assert len(getattr(cpu, "_warned_unknown", ())) == unknown, "Unknown HH3 opcode"
+        assert not cpu.expevt, f"HH3 exception {cpu.expevt:#x}"
+    raise AssertionError("sh4cc HH3 did not return")
+
+
+def run_generated_ntos_raw(root, path, expected):
+    """Validate PE and execute its SH4 instructions; NOT a full NTOS loader test."""
+    import struct
+    sys.path.insert(0, str(root))
+    from ruk.exword import EXWord
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    from sh4cc_package import check_pe
+    check_pe(path)
+    blob = path.read_bytes()
+    pe = struct.unpack_from("<I", blob, 0x3c)[0]
+    opt = struct.unpack_from("<H", blob, pe+20)[0]
+    section = pe + 24 + opt
+    size, offset = struct.unpack_from("<II", blob, section+16)
+    virtual = struct.unpack_from("<I", blob, section+8)[0]
+    code = blob[offset:offset+min(size,virtual)]
+    assert 0 < len(code) <= 16384
+    machine = EXWord()
+    base = machine.arena_start
+    machine.ram.write_bin(base-0x8c000000, code)
+    cpu = machine.cpu
+    end = base + 0xe0000
+    cpu.regs[15] = base + 0xd0000
+    cpu.regs["pr"] = end
+    cpu.pc = base
+    for step in range(100000):
+        if cpu.pc == end:
+            assert cpu.regs[0] == expected, (
+                f"SH4CC NTOS code returned {cpu.regs[0]}, expected {expected}")
+            print(json.dumps({"target": "generated-ntos-code", "status": "PASS",
+                              "file": path.name, "steps": step,
+                              "result": expected,
+                              "note": "PE headers checked; raw code only, no NTOS loader"}))
+            return
+        unknown = len(getattr(cpu, "_warned_unknown", ()))
+        cpu.step()
+        assert len(getattr(cpu, "_warned_unknown", ())) == unknown, "Unknown NTOS opcode"
+        assert not cpu.expevt, f"NTOS code exception {cpu.expevt:#x}"
+    raise AssertionError("sh4cc NTOS payload did not return")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ruk", type=Path, required=True)
     parser.add_argument("--edl", type=Path)
     parser.add_argument("--hh3", type=Path)
     parser.add_argument("--raw", type=Path, help="Raw code emitted by sh4cc SH4 encoder")
+    parser.add_argument("--generated-hh3", type=Path, action="append")
+    parser.add_argument("--generated-exe", type=Path, action="append")
     parser.add_argument("--vir-o0", type=Path)
     parser.add_argument("--vir-o2", type=Path)
     parser.add_argument("--compiler-edl", type=Path,
@@ -228,6 +298,12 @@ def main():
         run_hh3_test(args.ruk.resolve(), args.hh3.resolve())
     if args.raw:
         run_encoder_test(args.ruk.resolve(), args.raw.resolve())
+    for path in args.generated_hh3 or ():
+        run_generated_hh3(args.ruk.resolve(), path.resolve(),
+                          40 if "virtest" in path.name else 8)
+    for path in args.generated_exe or ():
+        run_generated_ntos_raw(args.ruk.resolve(), path.resolve(),
+                               40 if "VIRTEST" in path.name else 8)
     if args.vir_o0:
         run_vir_edl(args.ruk.resolve(), args.vir_o0.resolve(), 40)
     if args.vir_o2:
