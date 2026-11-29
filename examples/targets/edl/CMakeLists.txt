@@ -19,3 +19,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/edl.ld" "${edl_script}")
 set(SH4CC_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/smoke.c" CACHE FILEPATH "Toybox applet C source")
 add_edl(sh4cc_target_smoke "${SH4CC_SOURCE}")
 target_include_directories(sh4cc_target_smoke PRIVATE "${TOYBOX_INCLUDE_DIR}")
+
+# Real GCC-built on-device bootstrap compiler, independent of shecc VIR.
+add_edl(sh4cc "${CMAKE_CURRENT_SOURCE_DIR}/sh4cc.c")
+target_include_directories(sh4cc PRIVATE "${TOYBOX_INCLUDE_DIR}")
