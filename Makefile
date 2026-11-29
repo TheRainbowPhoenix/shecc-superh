@@ -163,8 +163,8 @@ all: config bootstrap
 sh4-vir: $(OUT)/shecc-sh4-vir
 
 $(OUT)/shecc-sh4-vir: src/main.c src/codegen/sh4/vir.c \
-        src/codegen/sh4/bootstrap.c src/codegen/sh4/encode.h \
-        $(OUT)/libc.inc config
+        src/codegen/sh4/bootstrap.c src/codegen/sh4/formats.c \
+        src/codegen/sh4/encode.h $(OUT)/libc.inc config
 	$(CC) $(CFLAGS) -DSH4CC_VIR_EXPERIMENT src/main.c -o $@
 
 
