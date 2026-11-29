@@ -68,8 +68,13 @@ def execute_gcc(path):
     cpu = machine.cpu
     base = machine.arena_start
     for addr, data, memsz in segments:
-        if addr < base or addr + memsz > base+0xc0000:
-            raise ValueError("GCC ELF segment is outside RuK test RAM")
+        # GNU ld puts a PT_LOAD for ELF headers slightly below .text's
+        # requested 0x8c700000 VMA. It is still valid EX-word RAM.
+        # Reject P0, MMIO and addresses outside the SDRAM window.
+        if addr < 0x8c000000 or addr + memsz > 0x8d000000:
+            raise ValueError(
+                f"GCC ELF PT_LOAD outside Exword SDRAM: {addr:#x}"
+                f" + {memsz:#x}, expected P1 RAM")
         machine.ram.write_bin(addr-0x8c000000, data)
         if memsz > len(data):
             machine.ram.write_bin(addr-0x8c000000+len(data),
