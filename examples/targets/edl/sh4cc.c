@@ -6,6 +6,7 @@
  * shell_api rather than depending on newlib filesystem calls.
  */
 #include "../../../src/codegen/sh4/bootstrap.c"
+#include "../../../src/codegen/sh4/formats.c"
 #include "shell_api.h"
 #include "shell_format.h"
 
@@ -23,6 +24,7 @@ EDL_METADATA const struct edl_metadata sh4cc_meta = {
 
 static char source_bytes[SH4CC_MAX_SOURCE + 1];
 static unsigned char output_bytes[SH4CC_IMAGE_LIMIT];
+static unsigned char intermediate[SH4CC_IMAGE_LIMIT];
 
 static void write_message(const struct shell_api *sh, const char *message)
 {
@@ -53,17 +55,36 @@ static const char *filename_command(const char *path)
     return command;
 }
 
+static const char *file_target(const char *path)
+{
+    const char *p = path, *dot = NULL;
+
+    while (*p) {
+        if (*p == '.')
+            dot = p;
+        p++;
+    }
+    if (dot && sc_eq(dot, ".edl"))
+        return "edl";
+    if (dot && sc_eq(dot, ".hh3"))
+        return "hh3";
+    if (dot && (sc_eq(dot, ".exe") || sc_eq(dot, ".EXE")))
+        return "ntos";
+    return NULL;
+}
+
 int edl_main(const struct edl_api *api)
 {
     const struct shell_api *sh = shell_from_edl(api);
     char inpath[EDL_PATH_MAX], outpath[EDL_PATH_MAX];
     int input_length;
-    size_t binary_length = 0;
+    size_t binary_length = 0, intermediate_length = 0;
+    const char *target;
     const char *error = NULL;
     if (!sh)
         return 2;
     if (sh->argc != 3) {
-        write_message(sh, "usage: sh4cc SOURCE.c OUTPUT.edl\n");
+        write_message(sh, "usage: sh4cc SOURCE.c OUTPUT.{edl,hh3,exe}\n");
         return 2;
     }
     if (sh->resolve_path(sh->argv[1], inpath) < 0 ||
@@ -81,9 +102,19 @@ int edl_main(const struct edl_api *api)
         write_message(sh, "sh4cc: unable to read C source\n");
         return 1;
     }
+    target = file_target(outpath);
+    if (!target) {
+        write_message(sh, "sh4cc: choose .edl, .hh3 or .exe output\n");
+        return 2;
+    }
     if (sh4cc_compile(source_bytes, (size_t) input_length,
-                      filename_command(outpath), output_bytes,
-                      sizeof(output_bytes), &binary_length, &error) != 0) {
+                      sc_eq(target, "edl") ? filename_command(outpath)
+                                           : "compiled",
+                      intermediate, sizeof(intermediate),
+                      &intermediate_length, &error) != 0 ||
+        sh4cc_transcode(intermediate, intermediate_length, target,
+                        output_bytes, sizeof(output_bytes),
+                        &binary_length, &error) != 0) {
         write_message(sh, "sh4cc: compile error: ");
         write_message(sh, error ? error : "unknown");
         write_message(sh, "\n");
@@ -95,6 +126,6 @@ int edl_main(const struct edl_api *api)
         write_message(sh, "sh4cc: failed writing output EDL\n");
         return 1;
     }
-    write_message(sh, "sh4cc: SH4BE EDL compiled successfully\n");
+    write_message(sh, "sh4cc: SH4BE target compiled successfully\n");
     return 0;
 }
