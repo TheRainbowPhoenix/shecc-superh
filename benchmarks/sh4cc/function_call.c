@@ -4,5 +4,6 @@ static int muladd(int x)
 }
 int main(void)
 {
-    return muladd(7);
+    volatile int input = 7;
+    return muladd(input);
 }
