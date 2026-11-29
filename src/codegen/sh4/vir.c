@@ -10,6 +10,7 @@
  * C parser, SCCP/GVN/DCE/loop optimizers and verified VIR graph.
  */
 #include "bootstrap.c"
+#include "formats.c"
 
 #define SH4_VIR_MAX_VALUES 192
 #define SH4_VIR_MAX_BLOCKS 128
