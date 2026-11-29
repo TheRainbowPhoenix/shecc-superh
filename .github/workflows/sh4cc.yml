@@ -132,6 +132,20 @@ jobs:
             -DFXLINK_DISABLE_SDL2=ON -DFXLINK_DISABLE_UDISKS2=ON
           cmake --build /tmp/fxsdk-build --parallel 2
           cmake --install /tmp/fxsdk-build
+          git clone --depth=1 https://github.com/brijohn/elf2d01.git /tmp/elf2d01
+          cc -O2 /tmp/elf2d01/elf2d01.c -o /tmp/fxsdk-exword/bin/elf2d01
+      - name: Install EX-word gint runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch exword \
+            https://github.com/TheRainbowPhoenix/gint-exword.git /tmp/gint-src
+          cmake -S /tmp/gint-src -B /tmp/gint-build \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/fxsdk-exword/lib/cmake/fxsdk/EXWORD.cmake \
+            -DCMAKE_INSTALL_PREFIX=/tmp/gint-exword \
+            -DCMAKE_MODULE_PATH=/tmp/fxsdk-exword/lib/cmake/fxsdk
+          cmake --build /tmp/gint-build --parallel 2
+          cmake --install /tmp/gint-build
       - name: Link Toybox-compatible SH4BE EDL applet
         shell: bash
         run: |
@@ -144,6 +158,24 @@ jobs:
             --edelweiss-sdk "$GITHUB_WORKSPACE/dependencies/edelweiss/sdk" \
             --toybox-include "$GITHUB_WORKSPACE/dependencies/toybox/include"
           sh-elf-readelf -h artifacts/edl/sh4cc_target_smoke.edl
+      - name: Build and package standalone EX-word D01 (gint smoke)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S examples/targets/d01 -B build/d01 \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/fxsdk-exword/lib/cmake/fxsdk/EXWORD.cmake \
+            -DCMAKE_PREFIX_PATH=/tmp/gint-exword \
+            '-DCMAKE_MODULE_PATH=/tmp/gint-exword/lib/cmake/fxsdk;/tmp/fxsdk-exword/lib/cmake/fxsdk'
+          cmake --build build/d01 --parallel 2
+          mkdir -p artifacts/d01
+          python3 tools/sh4cc_package.py --target d01 \
+            --input build/d01/sh4cc.d01 \
+            --output artifacts/d01/sh4cc-smoke.d01
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-standalone-d01-smoke-not-compiler
+          path: artifacts/d01/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: sh4cc-toybox-edl-smoke-not-compiler
