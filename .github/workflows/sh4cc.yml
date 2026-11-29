@@ -64,6 +64,19 @@ jobs:
             python3 tools/sh4cc_package.py --target edl \
               --input "$out" --output "artifacts/host/checked-${opt,,}.edl"
           done
+      - name: Compile C benchmark corpus with bootstrap, VIR O0 and VIR O2
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/sh4cc_bench_build.py \
+            --vir out/shecc-sh4-vir \
+            --bootstrap /tmp/sh4cc-bootstrap \
+            --out artifacts/bench-host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-benchmark-generated-edl
+          path: artifacts/bench-host/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: sh4cc-optimized-vir-edl
@@ -128,6 +141,28 @@ jobs:
           check_pe("artifacts/ntos/SH4SMOKE.EXE")
           print("PASS: real SH4BE PE32 Windows CE image")
           PY
+      - name: GCC SH4A-NOFPU benchmark matrix O0 O1 O2 Os
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/gcc
+          for source in benchmarks/sh4cc/*.c; do
+            case_name="$(basename "$source" .c)"
+            for level in O0 O1 O2 Os; do
+              sh4a_nofpueb-elf-gcc "-$level" -ffreestanding -fno-builtin \
+                -fno-pic -fno-pie -fno-stack-protector \
+                -fno-unwind-tables -fno-asynchronous-unwind-tables \
+                -nostdlib -Wl,--build-id=none \
+                -T benchmarks/sh4cc/gcc.ld -Wl,-e,_main \
+                "$source" -lgcc -o "artifacts/gcc/${case_name}-${level}.elf"
+            done
+          done
+          sh4a_nofpueb-elf-readelf -h artifacts/gcc/loop_branch-O2.elf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-gcc-benchmark-elf
+          path: artifacts/gcc/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: sh4cc-hh3-smoke-not-compiler
