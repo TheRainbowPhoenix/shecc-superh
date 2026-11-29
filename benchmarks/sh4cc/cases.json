@@ -50,6 +50,21 @@
       "name": "function_call",
       "expected": 22,
       "tier": "advanced"
+    },
+    {
+      "name": "divmod_negative",
+      "expected": 23,
+      "tier": "advanced"
+    },
+    {
+      "name": "divmod_unsigned",
+      "expected": 87,
+      "tier": "advanced"
+    },
+    {
+      "name": "divmod_intmin",
+      "expected": 168,
+      "tier": "advanced"
     }
   ]
 }
