@@ -50,6 +50,20 @@ jobs:
             --input artifacts/host/result.edl \
             --output artifacts/host/result-validated.edl
           cmp artifacts/host/result.edl artifacts/host/result-validated.edl
+          /tmp/sh4cc-bootstrap tests/sh4cc_bootstrap_input.c \
+            artifacts/host/result.hh3
+          /tmp/sh4cc-bootstrap tests/sh4cc_bootstrap_input.c \
+            artifacts/host/RESULT.EXE
+          python3 tools/sh4cc_package.py --target hh3 \
+            --input artifacts/host/result.hh3 \
+            --output artifacts/host/validated.hh3
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0,"tools")
+          from sh4cc_package import check_pe
+          check_pe("artifacts/host/RESULT.EXE")
+          print("PASS native sh4cc NTOS SH4BE PE32")
+          PY
       - name: Compile optimized shecc VIR into native SH4BE EDL (O0 and O2)
         shell: bash
         run: |
@@ -72,6 +86,33 @@ jobs:
             --vir out/shecc-sh4-vir \
             --bootstrap /tmp/sh4cc-bootstrap \
             --out artifacts/bench-host
+      - name: Produce HH3 and NTOS binaries directly from optimized shecc VIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          out/shecc-sh4-vir --sh4-out --no-libc \
+            -o artifacts/host/virtest.hh3 tests/sh4cc_vir_test.c
+          out/shecc-sh4-vir --sh4-out --no-libc \
+            -o artifacts/host/VIRTEST.EXE tests/sh4cc_vir_test.c
+          python3 tools/sh4cc_package.py --target hh3 \
+            --input artifacts/host/virtest.hh3 \
+            --output artifacts/host/virtest-validated.hh3
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0,"tools")
+          from sh4cc_package import check_pe
+          check_pe("artifacts/host/VIRTEST.EXE")
+          print("PASS optimized VIR SH4BE NTOS PE32")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-compiled-hh3-and-ntos
+          path: |
+            artifacts/host/result.hh3
+            artifacts/host/RESULT.EXE
+            artifacts/host/virtest.hh3
+            artifacts/host/VIRTEST.EXE
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: sh4cc-benchmark-generated-edl
