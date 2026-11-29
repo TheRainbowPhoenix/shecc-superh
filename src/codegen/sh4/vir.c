@@ -97,10 +97,25 @@ static void sh4_vir_store_slot(sh4_vir_state_t *s, int slot)
     sc_emit(c, sh4_movl_store(0, 2));
 }
 
+/* Signed 8-bit constants can be materialized in one SH4 instruction. */
+static bool sh4_vir_inline_constant(const vir_value_t *v)
+{
+    uint32_t value;
+
+    if (!v || v->opcode != VIR_OP_CONST)
+        return false;
+    value = (uint32_t)v->constant;
+    return value <= 127u || value >= 0xffffff80u;
+}
+
 static void sh4_vir_load(sh4_vir_state_t *s, const vir_value_t *value)
 {
     if (!value || value->id < 0 || value->id >= s->value_count) {
         sc_fail(&s->code, "invalid VIR SSA operand");
+        return;
+    }
+    if (sh4_vir_inline_constant(value)) {
+        sc_const(&s->code, (uint32_t)value->constant);
         return;
     }
     sh4_vir_load_slot(s, value->id);
@@ -231,6 +246,49 @@ static void sh4_vir_divide(sh4cc_compiler *c, vir_opcode_t op)
     sc_emit(c, sh4_mov_rr(modulo ? 6 : 3, 0));
 }
 
+/* Select single-word SH4 immediate forms instead of a spilled second input.
+ * No T-bit state crosses operations: every comparison consumes its result
+ * immediately with MOVT and stores the boolean SSA value. */
+static bool sh4_vir_binary_immediate(sh4_vir_state_t *s,
+                                     const vir_value_t *v)
+{
+    sh4cc_compiler *c = &s->code;
+    uint32_t u;
+    int64_t signed_value, delta;
+
+    if (!v->op1 || v->op1->opcode != VIR_OP_CONST)
+        return false;
+    u = (uint32_t)v->op1->constant;
+    signed_value = (int32_t)u;
+    if (v->opcode == VIR_OP_ADD || v->opcode == VIR_OP_SUB) {
+        delta = v->opcode == VIR_OP_ADD ? signed_value : -signed_value;
+        if (delta < -128 || delta > 127)
+            return false;
+        sh4_vir_load(s, v->op0);
+        sc_emit(c, sh4_add_imm8(0, (int)delta));
+        return true;
+    }
+    if (v->opcode == VIR_OP_EQ && signed_value >= -128 &&
+        signed_value <= 127) {
+        sh4_vir_load(s, v->op0);
+        sc_emit(c, (uint16_t)(0x8800u | (u & 255u))); /* cmp/eq #imm,r0 */
+        sc_emit(c, 0x0029); /* movt r0 */
+        return true;
+    }
+    if (u > 255u)
+        return false;
+    if (v->opcode == VIR_OP_BITAND || v->opcode == VIR_OP_BITOR ||
+        v->opcode == VIR_OP_BITXOR) {
+        uint16_t opcode = v->opcode == VIR_OP_BITAND ? 0xc900u
+                          : v->opcode == VIR_OP_BITOR ? 0xcb00u
+                                                       : 0xca00u;
+        sh4_vir_load(s, v->op0);
+        sc_emit(c, (uint16_t)(opcode | u));
+        return true;
+    }
+    return false;
+}
+
 /* Materialize SSA integer values and spill at each definition. */
 static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
 {
@@ -245,6 +303,8 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
 
     if (v->is_block_param || v->opcode == VIR_OP_PARAM ||
         v->opcode == VIR_OP_LOAD)
+        return;
+    if (sh4_vir_inline_constant(v))
         return;
 
     switch (v->opcode) {
@@ -306,6 +366,8 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
     case VIR_OP_EQ:
     case VIR_OP_SLT:
     case VIR_OP_PTRADD:
+        if (sh4_vir_binary_immediate(s, v))
+            break;
         sh4_vir_load(s, v->op0);
         sc_emit(c, sh4_mov_rr(0, 1));
         sh4_vir_load(s, v->op1);
