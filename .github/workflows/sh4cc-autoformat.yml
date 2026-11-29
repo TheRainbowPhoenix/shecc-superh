@@ -1,0 +1,47 @@
+name: Temporary sh4cc source formatter
+on:
+  push:
+    branches: [sh4cc]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  format:
+    if: github.ref == 'refs/heads/sh4cc'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: sh4cc
+          persist-credentials: true
+      - uses: ./.github/actions/setup-build-env
+        with:
+          architecture: x64
+          link-mode: static
+          github-token: ${{ github.token }}
+          style-tools: 'true'
+      - name: Reformat changed SH4 compiler sources with upstream formatters
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(
+            src/codegen/sh4/encode.h
+            src/codegen/sh4/bootstrap.c
+            src/codegen/sh4/vir.c
+            src/codegen/sh4/formats.c
+            src/main.c
+            tools/sh4cc_bootstrap_host.c
+            examples/targets/edl/sh4cc.c
+            benchmarks/sh4cc/*.c
+            tests/sh4cc_vir_test.c
+          )
+          commentflow -- "${files[@]}"
+          clang-format-20 -i "${files[@]}"
+          git add -- "${files[@]}"
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'Format sh4cc VIR/backend and benchmark C code'
+            git push origin HEAD:sh4cc
+          fi
