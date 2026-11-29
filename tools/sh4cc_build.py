@@ -43,6 +43,11 @@ def build(args):
                  "-DSH4CC_SOURCE=" + str(source)])
             run(["cmake", "--build", cmake_build, "--parallel", "2"])
             elf = cmake_build / "sh4cc_target_smoke.edl"
+            if args.compiler_output:
+                # A genuine SH4 executable that reads C and produces EDLs,
+                # but still uses a deliberately restricted bootstrap frontend.
+                package("edl", cmake_build / "sh4cc.edl",
+                        args.compiler_output)
         else:
             prefix = args.toolchain_prefix
             gcc = prefix + "gcc"
@@ -79,6 +84,8 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--toolchain-prefix", default="sh4a_nofpueb-elf-")
     parser.add_argument("--hh3-sdk", default="/sdk")
+    parser.add_argument("--compiler-output", type=Path,
+                        help="With --target edl also package GCC-built sh4cc.edl")
     parser.add_argument("--edelweiss-sdk")
     parser.add_argument("--toybox-include")
     parser.add_argument("--fxsdk")
