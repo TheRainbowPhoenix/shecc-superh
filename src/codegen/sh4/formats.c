@@ -59,7 +59,7 @@ int sh4cc_transcode(const unsigned char *edl, size_t edl_size,
         return -1;
     }
     code_len-=4; /* The original EDL has an unused DIR32 relocation cell. */
-    if (!strcmp(target, "edl")) {
+    if (sc_eq(target, "edl")) {
         if (edl_size > capacity) {
             *message="output buffer too small";
             return -1;
@@ -68,7 +68,7 @@ int sh4cc_transcode(const unsigned char *edl, size_t edl_size,
         *written=edl_size;
         return 0;
     }
-    if (!strcmp(target, "hh3")) {
+    if (sc_eq(target, "hh3")) {
         static const char names[]="\0.text\0.shstrtab\0";
         size_t text=256;
         size_t names_off=(text+code_len+3u)&~(size_t)3u;
@@ -120,7 +120,7 @@ int sh4cc_transcode(const unsigned char *edl, size_t edl_size,
         *written=total;
         return 0;
     }
-    if (!strcmp(target,"ntos")) {
+    if (sc_eq(target, "ntos")) {
         size_t raw_size=sc_align512(code_len);
         size_t total=512+raw_size;
         size_t fh=0x44, opt=0x58, sec=opt+224;
