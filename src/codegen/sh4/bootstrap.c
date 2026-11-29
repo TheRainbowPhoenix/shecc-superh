@@ -8,7 +8,8 @@
  *
  * Supported: int main(void), up to 16 local ints, integer constants,
  * assignments, + - * & | ^, == != < <= > >=, unary +/-/!/~, if/else, while,
- * for, blocks and return. Not supported: pointers, functions, arrays, calls,
+ * for, blocks, volatile int local storage, and return.
+ * Not supported: pointers, functions, arrays, calls,
  * printf, division,
  * preprocessing, floats, shifts, short-circuit &&/||, switch or ABI imports.
  *
@@ -34,6 +35,7 @@ enum {
     T_NAME,
     T_NUMBER,
     T_INT,
+    T_VOLATILE,
     T_VOID,
     T_RETURN,
     T_IF,
@@ -155,6 +157,8 @@ static void sc_next(sh4cc_compiler *c)
         c->token = T_NAME;
         if (sc_eq(c->name, "int"))
             c->token = T_INT;
+        if (sc_eq(c->name, "volatile"))
+            c->token = T_VOLATILE;
         if (sc_eq(c->name, "void"))
             c->token = T_VOID;
         if (sc_eq(c->name, "return"))
@@ -543,7 +547,11 @@ static void sc_statement(sh4cc_compiler *c, int depth)
         while (!c->error && c->token != '}' && c->token != T_END)
             sc_statement(c, depth + 1);
         sc_expect(c, '}');
-    } else if (sc_accept(c, T_INT)) {
+    } else if (c->token == T_INT || c->token == T_VOLATILE) {
+        if (sc_accept(c, T_VOLATILE))
+            sc_expect(c, T_INT);
+        else
+            sc_next(c);
         sc_declare(c);
         sc_expect(c, ';');
     } else if (sc_accept(c, T_RETURN)) {
@@ -575,7 +583,11 @@ static void sc_statement(sh4cc_compiler *c, int depth)
         sc_patch(c, exit_branch, c->length);
     } else if (sc_accept(c, T_FOR)) {
         sc_expect(c, '(');
-        if (sc_accept(c, T_INT)) {
+        if (c->token == T_INT || c->token == T_VOLATILE) {
+            if (sc_accept(c, T_VOLATILE))
+                sc_expect(c, T_INT);
+            else
+                sc_next(c);
             sc_declare(c);
         } else if (c->token != ';') {
             sc_expr(c);
