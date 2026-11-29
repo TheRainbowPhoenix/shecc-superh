@@ -304,10 +304,10 @@ jobs:
           if-no-files-found: error
 
   ruk-execution:
-    name: RuK ewxord - execute actual HH3 and EDL machine code
+    name: RuK ewxord - execute advanced on-device C compiler and generated SH4
     runs-on: ubuntu-24.04
     needs: [host, hh3-and-ntos, exword]
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -368,6 +368,21 @@ jobs:
             --generated-hh3 artifacts/compiled/virtest.hh3 \
             --generated-exe artifacts/compiled/RESULT.EXE \
             --generated-exe artifacts/compiled/VIRTEST.EXE
+      - name: Run user-supplied advanced C corpus with real on-device optimizers O0 O1 O2
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/sh4cc_advanced_ruk_test.py \
+            --ruk dependencies/ruk \
+            --compiler artifacts/edl/sh4cc.edl \
+            --levels 0,1,2 \
+            --report artifacts/advanced-report/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sh4cc-advanced-ondevice-ruk-results
+          path: artifacts/advanced-report/results.json
+          if-no-files-found: warn
       - name: Run benchmark corpus in RuK and report GCC comparisons
         shell: bash
         run: |
