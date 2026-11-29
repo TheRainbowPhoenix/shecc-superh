@@ -6,12 +6,18 @@ container and runtime; SH4 **big-endian** is the validated path so far.
 
 ## Two different, working SH4 code-generation paths
 
-**On-device Toybox compiler (GCC-built):**
-`examples/targets/edl/sh4cc.c` compiles to `sh4cc.edl` through GNU SH4.
-When run inside Toybox, this applet reads C source with `shell_api` and
-generates native SH4 instructions itself using
-`src/codegen/sh4/bootstrap.c`. It does **not** use GNU GCC to compile
-the user's C source. Its small, independent parser is **not** shecc VIR.
+**On-device Toybox advanced compiler (GCC-built):**
+`examples/targets/edl/sh4cc_advanced.c` is now the source of
+`sh4cc.edl`, cross-built with GNU SH4A-NOFPU GCC. When executed inside
+Toybox, it reads C through `shell_api`, parses and optimizes it using
+`src/codegen/sh4/son5h_core.c` and emits native SH4 instructions and output
+images with `src/codegen/sh4/advanced_pack.c`. All code generation and
+-O0/-O1/-O2 optimization happens **inside the EDL process**, with no GCC
+compiler required at runtime. The core is adapted from the user-supplied
+SON5H mini compiler, and should be reviewed for source attribution/licensing
+before merging. This is **not** the shecc VIR/SSA optimizer on-device.
+The old `examples/targets/edl/sh4cc.c` and
+`src/codegen/sh4/bootstrap.c` remain as baseline sources.
 
 **Hosted optimized shecc VIR SH4 emitter:**
 `src/codegen/sh4/vir.c` is included by `src/main.c` only when
@@ -22,8 +28,10 @@ not yet a cross-compiled on-device version of shecc. No native `ARCH=sh4`
 bootstrap or SH4 register allocator exists. The regular ARM, ARM64, RV32
 and x64 build paths are unaffected.
 
-Both paths share `src/codegen/sh4/encode.h` instruction primitives and
-`src/codegen/sh4/formats.c` binary-format serialization.
+The hosted VIR and advanced on-device paths currently use **different**
+instruction selection backends and image writers. The advanced on-device
+compiler does not yet use VIR; merging the two optimization pipelines is a
+separate architecture milestone.
 
 ## Build and use
 
@@ -36,14 +44,31 @@ install its `sh4cc.edl` into the Toybox command modules. In the terminal:
     sh4cc source.c program.hh3
     sh4cc source.c PROGRAM.EXE
 
-For EDL, the command is the lowercase name of the output file. Input must
-currently be `int main(void) { ... }`, with up to 16 scalar int locals.
-Supported: integer constants, `volatile int` locals, arithmetic `+`, `-`,
-`*`, bitwise `&`, `|`, `^`, comparisons, assignment, `if/else`, `while`,
-`for` and `return`. Unsupported: arbitrary functions, pointers, arrays,
-32-bit division, C preprocessing, C99 library calls and floating point.
-Source limit 16 KiB; machine-code limit 1800 16-bit instructions. This is
-intended to provide a usable first on-device compiler, not full C.
+Optimization levels run directly inside the EDL compiler:
+
+    sh4cc -O0 source.c output.edl    # stack-based locals; baseline
+    sh4cc -O1 source.c output.edl    # common locals allocated to SH4 registers
+    sh4cc -O2 source.c output.edl    # additional strength reduction (default)
+
+The expanded C subset supports multiple functions, recursion, globals,
+integer arrays and pointers, indexing, bitwise shifts, 32-bit division,
+structs and integer-oriented C benchmarks. It is still a C **subset**:
+do not expect full C99 or standard libc, floating point, arbitrarily
+large translation units, or external ABI imports. The compact work budget
+currently includes a 32-KiB input buffer, 32-KiB machine-code buffer,
+3000 AST nodes and 512 symbols; practical limits are checked at compile
+time. Optimized register allocation and arithmetic are inherited/adapted
+from SON5H, not shecc SSA.
+
+The new CI regression corpus lives under `tests/sh4cc_advanced/` and
+includes nine complex algorithms from the user-supplied test archive:
+RC4, CRC32, division, matrix multiplication, MD5, PRNG, quicksort,
+SHA-256, and a sieve. `tests/sh4cc_advanced/golden.json` records
+independently verified expected return codes and all 16 `observed[]`
+elements; `tests/sh4cc_advanced_ruk_test.py` actually runs the GCC-built
+compiler in RuK and executes each generated EDL at -O0/-O1/-O2.
+The compiler EDL has approximately 41 KiB on disk and 348 KiB BSS;
+both its code and workspace fit in the 0xF0000-byte EX-word resident arena.
 
 The generated `.hh3` contains freestanding ELF32BE SuperH code with a
 minimal entry; it is *not yet linked against Hollyhock SDK services*.
@@ -81,8 +106,10 @@ swap target ABIs or produce the shecc optimizing backend's machine code.
 - execution of EDL and HH3 source-level smoke fixtures;
 - execution of raw original SH4 encoded instructions;
 - real O0/O2 optimized shecc VIR EDL executions;
-- the GCC-built resident sh4cc applet compiling C source into EDL, HH3,
-  and EXE, including byte-identical host/on-device output;
+- the GCC-built **advanced** sh4cc applet compiling C source into EDL,
+  HH3 and EXE and executing the generated machine code in RuK;
+- nine advanced real-world C programs at -O0/-O1/-O2, comparing whole
+  observed[16] arrays and return values against the independent oracle;
 - HH3 through RuK's real HH3 loader, NTOS PE's **raw code only** after
   PE32 structure validation, and expected integer return values;
 - a benchmark corpus under `benchmarks/sh4cc/` with seven runtime-dependent
@@ -114,9 +141,10 @@ write service so the actual resident compiler can run. This test does
 1. Complete the VIR machine-lowering architecture: allocate SH4 registers
    with R0 special constraints, model T-bit/PR/MACH/MACL, handle delay slots,
    long branches and PC-relative literal pools.
-2. Move the full shecc optimizing frontend and VIR SH4 backend into a native
-   Toybox EDL compiler, retaining working shell file I/O. Measure device RAM
-   and code size and test self-hosting.
+2. Integrate shecc's full typed VIR frontend and optimization pipeline with
+   the now-working advanced Toybox compiler; measure self-compilation,
+   RAM, and binary size. The advanced on-device compiler has its own
+   optimizers today; it does not magically become the VIR compiler.
 3. Implement complete ABI profiles (GNU SH, Renesas, Toybox, HH3, NTOS),
    then the little-endian output mode. No ABI should be assumed identical
    just because the programs use the same SH73050 CPU.
