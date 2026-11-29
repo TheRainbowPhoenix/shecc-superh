@@ -1,0 +1,163 @@
+name: sh4cc - host baseline and SH4 target contracts
+
+on:
+  push:
+    branches: [sh4cc]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sh4cc-targets-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: Host frontend, VIR and packaging tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build host compiler (upstream x64 backend)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make ARCH=x64 USE_QEMU=0
+          make ARCH=x64 USE_QEMU=0 check-stage0
+          mkdir -p artifacts/host
+          cp out/shecc artifacts/host/sh4cc
+          file artifacts/host/sh4cc
+      - name: Validate new SH4 encoder and package format contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic \
+            tests/sh4cc_encode_test.c -o /tmp/sh4cc-encode-test
+          /tmp/sh4cc-encode-test
+          python3 -m unittest discover -v -s tests -p 'sh4cc_*test.py'
+          python3 -m py_compile tools/sh4cc_package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-host-x64-development
+          path: artifacts/host/sh4cc
+          if-no-files-found: error
+
+  hh3-and-ntos:
+    name: SH4BE HH3 and NTOS packaging smoke (GNU cross-toolchain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/classpaddev/hollyhock-3:v2.2.2
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.github_token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/NTOS_SH4
+          ref: main
+          path: dependencies/ntos
+      - name: Prepare SH4 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq python3
+          sh4a_nofpueb-elf-gcc --version | head -1
+      - name: Cross-build and verify standalone HH3
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/hh3 artifacts/hh3
+          sh4a_nofpueb-elf-gcc -O2 -ffreestanding -fno-builtin \
+            -fno-unwind-tables -fno-asynchronous-unwind-tables \
+            -I/sdk/include examples/targets/hh3/smoke.c \
+            -L/sdk -lsdk -o build/hh3/smoke.elf
+          sh4a_nofpueb-elf-strip -o build/hh3/stripped.elf build/hh3/smoke.elf
+          python3 tools/sh4cc_package.py --target hh3 \
+            --input build/hh3/stripped.elf --output artifacts/hh3/sh4cc-smoke.hh3
+          sh4a_nofpueb-elf-readelf -h artifacts/hh3/sh4cc-smoke.hh3
+      - name: Cross-build and verify NTOS SH4BE EXE
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ntos artifacts/ntos
+          sh4a_nofpueb-elf-gcc -ffreestanding -fno-builtin -O2 \
+            -fno-stack-protector -c examples/targets/ntos/smoke.c \
+            -o build/ntos/smoke.o
+          sh4a_nofpueb-elf-gcc -nostdlib -Wl,--emit-relocs \
+            -Wl,-e,_main -T examples/targets/ntos/payload.ld \
+            -o build/ntos/smoke.elf build/ntos/smoke.o
+          python3 tools/sh4cc_package.py --target ntos \
+            --input build/ntos/smoke.elf \
+            --output artifacts/ntos/SH4SMOKE.EXE \
+            --elf2ntx dependencies/ntos/tools/elf2ntx.py
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "tools")
+          from sh4cc_package import check_pe
+          check_pe("artifacts/ntos/SH4SMOKE.EXE")
+          print("PASS: real SH4BE PE32 Windows CE image")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-hh3-smoke-not-compiler
+          path: artifacts/hh3/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-ntos-smoke-not-compiler
+          path: artifacts/ntos/
+          if-no-files-found: error
+
+  exword:
+    name: Toybox CLI EDL packaging smoke (GNU cross-toolchain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container:
+      image: ghcr.io/therainbowphoenix/gint-docker:main
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/Edelweiss
+          ref: 72633557214d2ccaae671717d821a1d4e2f230f9
+          path: dependencies/edelweiss
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/Exword-toybox
+          ref: main
+          path: dependencies/toybox
+      - name: Install fxSDK EX-word toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch exword \
+            https://github.com/TheRainbowPhoenix/fxsdk-exword.git /tmp/fxsdk-src
+          cmake -S /tmp/fxsdk-src -B /tmp/fxsdk-build \
+            -DCMAKE_INSTALL_PREFIX=/tmp/fxsdk-exword \
+            -DFXLINK_DISABLE_SDL2=ON -DFXLINK_DISABLE_UDISKS2=ON
+          cmake --build /tmp/fxsdk-build --parallel 2
+          cmake --install /tmp/fxsdk-build
+      - name: Link Toybox-compatible SH4BE EDL applet
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S examples/targets/edl -B build/edl \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/fxsdk-exword/lib/cmake/fxsdk/EXWORD.cmake \
+            -DEDELWEISS_SDK_DIR="$GITHUB_WORKSPACE/dependencies/edelweiss/sdk" \
+            -DTOYBOX_INCLUDE_DIR="$GITHUB_WORKSPACE/dependencies/toybox/include"
+          cmake --build build/edl --parallel 2
+          mkdir -p artifacts/edl
+          python3 tools/sh4cc_package.py --target edl \
+            --input build/edl/sh4cc_target_smoke.edl \
+            --output artifacts/edl/sh4cc_target_smoke.edl
+          sh-elf-readelf -h artifacts/edl/sh4cc_target_smoke.edl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-toybox-edl-smoke-not-compiler
+          path: artifacts/edl/
+          if-no-files-found: error
