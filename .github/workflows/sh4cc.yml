@@ -50,6 +50,25 @@ jobs:
             --input artifacts/host/result.edl \
             --output artifacts/host/result-validated.edl
           cmp artifacts/host/result.edl artifacts/host/result-validated.edl
+      - name: Compile optimized shecc VIR into native SH4BE EDL (O0 and O2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make ARCH=x64 USE_QEMU=0 sh4-vir
+          for opt in O0 O2; do
+            flags=()
+            if [ "$opt" = O0 ]; then flags=(--no-opt); fi
+            out="artifacts/host/vir-${opt,,}.edl"
+            out/shecc-sh4-vir --sh4-edl --no-libc "${flags[@]}" \
+              -o "$out" tests/sh4cc_vir_test.c
+            python3 tools/sh4cc_package.py --target edl \
+              --input "$out" --output "artifacts/host/checked-${opt,,}.edl"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-optimized-vir-edl
+          path: artifacts/host/vir-*.edl
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: sh4cc-bootstrap-reference-edl
