@@ -198,7 +198,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: sh4cc-toybox-edl-smoke-not-compiler
-          path: artifacts/edl/
+          path: artifacts/edl/sh4cc_target_smoke.edl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-toybox-compiler-edl
+          path: artifacts/edl/sh4cc.edl
           if-no-files-found: error
 
   ruk-execution:
@@ -216,6 +221,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: sh4cc-toybox-edl-smoke-not-compiler
+          path: artifacts/edl
+      - uses: actions/download-artifact@v4
+        with:
+          name: sh4cc-toybox-compiler-edl
           path: artifacts/edl
       - uses: actions/download-artifact@v4
         with:
