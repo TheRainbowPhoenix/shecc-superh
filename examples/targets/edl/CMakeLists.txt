@@ -16,5 +16,6 @@ endif()
 string(REPLACE "${marker}" "${marker}\n    .edl.cmd 0 (INFO) : { KEEP(*(.edl.cmd)) } :NONE"
   edl_script "${edl_script}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/edl.ld" "${edl_script}")
-add_edl(sh4cc_target_smoke "${CMAKE_CURRENT_SOURCE_DIR}/smoke.c")
+set(SH4CC_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/smoke.c" CACHE FILEPATH "Toybox applet C source")
+add_edl(sh4cc_target_smoke "${SH4CC_SOURCE}")
 target_include_directories(sh4cc_target_smoke PRIVATE "${TOYBOX_INCLUDE_DIR}")
