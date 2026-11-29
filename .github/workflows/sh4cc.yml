@@ -271,6 +271,8 @@ jobs:
             --edelweiss-sdk "$GITHUB_WORKSPACE/dependencies/edelweiss/sdk" \
             --toybox-include "$GITHUB_WORKSPACE/dependencies/toybox/include"
           sh-elf-readelf -h artifacts/edl/sh4cc_target_smoke.edl
+          sh-elf-readelf -h artifacts/edl/sh4cc.edl
+          sh-elf-size artifacts/edl/sh4cc.edl
       - name: Build and package standalone EX-word D01 (gint smoke)
         shell: bash
         run: |
@@ -360,9 +362,6 @@ jobs:
             --raw artifacts/encoder/sh4cc-raw-sh4be.bin \
             --compiler-edl artifacts/edl/sh4cc.edl \
             --source-file tests/sh4cc_bootstrap_input.c \
-            --host-reference artifacts/reference/result.edl \
-            --host-hh3 artifacts/compiled/result.hh3 \
-            --host-exe artifacts/compiled/RESULT.EXE \
             --vir-o0 artifacts/vir/vir-o0.edl \
             --vir-o2 artifacts/vir/vir-o2.edl \
             --generated-hh3 artifacts/compiled/result.hh3 \
