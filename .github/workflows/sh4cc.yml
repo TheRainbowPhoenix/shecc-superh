@@ -251,6 +251,10 @@ jobs:
           path: artifacts/hh3
       - uses: actions/download-artifact@v4
         with:
+          name: sh4cc-optimized-vir-edl
+          path: artifacts/vir
+      - uses: actions/download-artifact@v4
+        with:
           name: sh4cc-bootstrap-reference-edl
           path: artifacts/reference
       - name: Execute GCC-built apps and original sh4cc SH4 opcodes in RuK
@@ -268,7 +272,9 @@ jobs:
             --raw artifacts/encoder/sh4cc-raw-sh4be.bin \
             --compiler-edl artifacts/edl/sh4cc.edl \
             --source-file tests/sh4cc_bootstrap_input.c \
-            --host-reference artifacts/reference/result.edl
+            --host-reference artifacts/reference/result.edl \
+            --vir-o0 artifacts/vir/vir-o0.edl \
+            --vir-o2 artifacts/vir/vir-o2.edl
       - uses: actions/upload-artifact@v4
         with:
           name: sh4cc-native-encoder-ruk-probe
