@@ -10,6 +10,7 @@ Toybox's existing sandboxed file_write ABI, never substitutes host compilation.
 """
 import argparse
 import io
+import hashlib
 import json
 import shutil
 import struct
@@ -27,6 +28,8 @@ def main():
     cli.add_argument("--report", type=Path)
     cli.add_argument("--levels", default="0,1,2")
     cli.add_argument("--case-names", default="")
+    cli.add_argument("--code-reference", type=Path,
+                     help="optional SHA256 reference for O2 compiler output")
     args = cli.parse_args()
 
     sys.path.insert(0, str(args.ruk.resolve()))
@@ -61,6 +64,9 @@ def main():
 
     cases = json.loads((args.cases / "golden.json").read_text())["cases"]
     only = set(args.case_names.split(",")) if args.case_names else None
+    baseline = None
+    if args.code_reference:
+        baseline = json.loads(args.code_reference.read_text())["digests"]
     results = []
     compiler = args.compiler.resolve()
     if not compiler.is_file():
@@ -92,6 +98,14 @@ def main():
                         f"{name} O{level}: compiler rc={rc}, "
                         f"stdout={log.getvalue()!r}")
                 raw = output.read_bytes()
+                if baseline is not None and level == "2":
+                    expected_hash = baseline.get(name)
+                    actual_hash = hashlib.sha256(raw).hexdigest()
+                    if not expected_hash or expected_hash != actual_hash:
+                        raise AssertionError(
+                            f"{name}/O2: machine-code image changed during "
+                            f"SON5H readability-only refactor: "
+                            f"{actual_hash} != {expected_hash}")
                 image = EDLImage(raw)
                 symtab = image.section(".symtab")
                 assert symtab is not None
