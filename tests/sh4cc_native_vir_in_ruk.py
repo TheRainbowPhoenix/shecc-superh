@@ -271,6 +271,36 @@ int main(void)
     return greeting[0] + greeting[index];
 }
 """, 155),
+    "signed_pow2_negative": ("""int main(void)
+{
+    volatile int x = -131;
+    int q = x / 8;
+    int r = x % 8;
+    return q + r;
+}
+""", -19),
+    "signed_pow2_positive": ("""int main(void)
+{
+    volatile int x = 511;
+    int q = x / 16;
+    int r = x % 16;
+    return q * 10 + r;
+}
+""", 325),
+    "signed_pow2_intmin": ("""int main(void)
+{
+    volatile int x = (-2147483647 - 1);
+    int q = x / 128;
+    int r = x % 128;
+    return ((q >> 24) & 255) + r;
+}
+""", 255),
+    "signed_pow2_one": ("""int main(void)
+{
+    volatile int x = -131;
+    return x / 1 + x % 1 + 131;
+}
+""", 0),
 }
 
 
