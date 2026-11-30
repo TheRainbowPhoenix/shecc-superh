@@ -236,6 +236,41 @@ int main(void)
 }
 int main(void) { return sum_ascii("ABC"); }
 """, 198),
+    "struct_copy": ("""struct Record {
+    int count;
+    unsigned short weight;
+    char code;
+};
+int main(void)
+{
+    struct Record first;
+    first.count = 17;
+    first.weight = 400;
+    first.code = 65;
+    struct Record second;
+    second = first;
+    return second.count + second.weight + second.code;
+}
+""", 482),
+    "const_struct_table": ("""struct Entry { short kind; short flags; int value; };
+static const struct Entry table[3] = {
+    {1, 2, 12},
+    {3, 4, 29},
+    {5, 6, 47}
+};
+int main(void)
+{
+    volatile int i = 1;
+    return table[i].kind + table[i].value;
+}
+""", 32),
+    "global_string_pointer": ("""const char *greeting = "Hello, SH4";
+int main(void)
+{
+    volatile int index = 7;
+    return greeting[0] + greeting[index];
+}
+""", 155),
 }
 
 
@@ -336,7 +371,9 @@ def main():
                         f"expected {expected_rc}, steps {steps}")
                 if mode == "O2" and name in (
                         "initialized_global_pointer", "global_array_pointer",
-                        "factorial_recursion"):
+                        "factorial_recursion", "string_literal",
+                        "const_byte_table", "const_struct_table",
+                        "global_string_pointer"):
                     relocated_program = Shifted()
                     rel_services = EDLServices(
                         relocated_program, directory, image,
