@@ -142,7 +142,26 @@ int main(void) {
     int *p = nums;
     return p[idx] + nums[4];
 }
-""", 32),
+""", 32),    "initialized_globals": ("""int g = 13;
+int h = 7;
+int main(void) {
+    volatile int extra = 2;
+    return g + h + extra;
+}
+""", 22),
+    "initialized_array": ("""int nums[4] = {3,5,7,11};
+int main(void) {
+    volatile int i = 2;
+    return nums[i] + nums[3];
+}
+""", 18),
+    "initialized_global_pointer": ("""int counter = 3;
+int *ptr = &counter;
+int main(void) {
+    *ptr = *ptr + 7;
+    return counter;
+}
+""", 10),
 }
 
 
