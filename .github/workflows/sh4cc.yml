@@ -315,6 +315,11 @@ jobs:
           repository: TheRainbowPhoenix/RuK
           ref: 64994e99e96bc6cca59f28d30eddc800f3b51d5e
           path: dependencies/ruk
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/Exword-toybox
+          ref: 68c235692f02372df48ced50374a12b9a0a958b7
+          path: dependencies/toybox
       - uses: actions/download-artifact@v4
         with:
           name: sh4cc-toybox-edl-smoke-not-compiler
@@ -382,6 +387,29 @@ jobs:
         with:
           name: sh4cc-advanced-ondevice-ruk-results
           path: artifacts/advanced-report/results.json
+          if-no-files-found: warn
+      - name: Compile exact upstream Toybox C modules with host GCC and on-device sh4cc
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/sh4cc_toybox_upstream_test.py \
+            --toybox dependencies/toybox \
+            --out artifacts/toybox-tests
+          python3 tests/sh4cc_advanced_ruk_test.py \
+            --ruk dependencies/ruk \
+            --compiler artifacts/edl/sh4cc.edl \
+            --cases artifacts/toybox-tests \
+            --levels 0,1,2 \
+            --report artifacts/toybox-tests/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sh4cc-unmodified-toybox-parser-names
+          path: |
+            artifacts/toybox-tests/*.c
+            artifacts/toybox-tests/golden.json
+            artifacts/toybox-tests/origin.json
+            artifacts/toybox-tests/results.json
           if-no-files-found: warn
       - name: Run benchmark corpus in RuK and report GCC comparisons
         shell: bash
