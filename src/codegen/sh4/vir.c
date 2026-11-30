@@ -1234,6 +1234,92 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
     return 0;
 }
 
+/* A fixed-address freestanding executable for direct-main benchmarking.
+ * No EDL metadata, relocation sentinel, CRT or startup instructions.
+ * Preserve the same code/data offsets as the EDL backend; only section
+ * boundaries differ. Literal islands are deliberately counted in .text.
+ */
+static int sh4_vir_debug_elf(sh4cc_compiler *c,
+                             unsigned char *output,
+                             size_t capacity,
+                             size_t *written,
+                             const char **error)
+{
+    static const char names[] =
+        "\0.text\0.data\0.rodata\0.symtab\0.strtab\0.shstrtab\0";
+    static const char symbols[] = "\0_main\0";
+    sc_image w = {output, capacity, 256, NULL};
+    size_t code_bytes = (size_t) c->length * 2;
+    size_t data_offset = sc_align4(code_bytes);
+    size_t ro_offset = data_offset + c->global_bytes;
+    size_t load_bytes = ro_offset + c->rodata_bytes;
+    size_t text = sc_allocate(&w, load_bytes);
+    size_t symtab = sc_allocate(&w, 32);
+    size_t strtab = sc_allocate(&w, sizeof(symbols));
+    size_t shstrtab = sc_allocate(&w, sizeof(names));
+    size_t sht = sc_allocate(&w, 7 * 40);
+    if (w.error || w.length > SH4CC_IMAGE_LIMIT) {
+        *error = w.error ? w.error : "SH4 debug ELF too large";
+        return -1;
+    }
+    memset(output, 0, w.length);
+    for (int i = 0; i < c->length; i++)
+        sh4_write16(output + text + (size_t) i * 2, c->words[i],
+                    SH4CC_BIG_ENDIAN);
+    if (c->rodata_bytes)
+        memcpy(output + text + ro_offset, c->rodata, c->rodata_bytes);
+    memcpy(output, "\177ELF", 4);
+    output[4] = 1;
+    output[5] = 2;
+    output[6] = 1;
+    sc_u16(output, 16, 2);
+    sc_u16(output, 18, 42);
+    sc_u32(output, 20, 1);
+    sc_u32(output, 24, SH4CC_IMAGE_BASE);
+    sc_u32(output, 28, 52);
+    sc_u32(output, 32, (uint32_t) sht);
+    sc_u32(output, 36, 0x11);
+    sc_u16(output, 40, 52);
+    sc_u16(output, 42, 32);
+    sc_u16(output, 44, 1);
+    sc_u16(output, 46, 40);
+    sc_u16(output, 48, 7);
+    sc_u16(output, 50, 6);
+    sc_u32(output, 52, 1);
+    sc_u32(output, 56, (uint32_t) text);
+    sc_u32(output, 60, SH4CC_IMAGE_BASE);
+    sc_u32(output, 64, SH4CC_IMAGE_BASE);
+    sc_u32(output, 68, (uint32_t) load_bytes);
+    sc_u32(output, 72, (uint32_t) load_bytes);
+    sc_u32(output, 76, c->global_bytes ? 7 : 5);
+    sc_u32(output, 80, 0x100);
+    sc_u32(output, symtab + 16, 1);
+    sc_u32(output, symtab + 20, SH4CC_IMAGE_BASE);
+    output[symtab + 28] = 0x12;
+    sc_u16(output, symtab + 30, 1);
+    memcpy(output + strtab, symbols, sizeof(symbols));
+    memcpy(output + shstrtab, names, sizeof(names));
+#define SH4_DEBUG_NAME(n) sc_name_offset(names, sizeof(names), (n))
+    sc_section(&w, (int) sht + 40, SH4_DEBUG_NAME(".text"), 1, 6,
+               SH4CC_IMAGE_BASE, (uint32_t) text, (uint32_t) code_bytes,
+               0, 0, 2, 0);
+    sc_section(&w, (int) sht + 80, SH4_DEBUG_NAME(".data"), 1, 3,
+               SH4CC_IMAGE_BASE + (uint32_t) data_offset,
+               (uint32_t) (text + data_offset), c->global_bytes, 0, 0, 4, 0);
+    sc_section(&w, (int) sht + 120, SH4_DEBUG_NAME(".rodata"), 1, 2,
+               SH4CC_IMAGE_BASE + (uint32_t) ro_offset,
+               (uint32_t) (text + ro_offset), c->rodata_bytes, 0, 0, 4, 0);
+    sc_section(&w, (int) sht + 160, SH4_DEBUG_NAME(".symtab"), 2, 0, 0,
+               (uint32_t) symtab, 32, 5, 1, 4, 16);
+    sc_section(&w, (int) sht + 200, SH4_DEBUG_NAME(".strtab"), 3, 0, 0,
+               (uint32_t) strtab, sizeof(symbols), 0, 0, 1, 0);
+    sc_section(&w, (int) sht + 240, SH4_DEBUG_NAME(".shstrtab"), 3, 0, 0,
+               (uint32_t) shstrtab, sizeof(names), 0, 0, 1, 0);
+#undef SH4_DEBUG_NAME
+    *written = w.length;
+    return 0;
+}
+
 /* Enumerate the entire directly-reachable call graph, then emit functions into
  * the same position-independent .text. No runtime dynamic linker and no
  * absolute function pointers are necessary for these direct calls.
@@ -1241,6 +1327,7 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
 static int sh4_vir_compile(const vir_function_t *graph,
                            const vir_call_signature_t *signature,
                            const char *command,
+                           bool debug_elf,
                            unsigned char *output,
                            size_t capacity,
                            size_t *written,
@@ -1291,6 +1378,10 @@ static int sh4_vir_compile(const vir_function_t *graph,
          b = b->next)
         if (b->effects)
             needs_init = true;
+    if (needs_init && debug_elf) {
+        *error = "SH4 debug ELF requires globals without runtime initialization";
+        return -1;
+    }
     if (needs_init) {
         const vir_call_signature_t *init_signature =
             vir_frontend_signature(GLOBAL_FUNC);
@@ -1403,5 +1494,7 @@ static int sh4_vir_compile(const vir_function_t *graph,
         *error = s->code.error;
         return -1;
     }
+    if (debug_elf)
+        return sh4_vir_debug_elf(&s->code, output, capacity, written, error);
     return sc_build_elf(&s->code, command, output, capacity, written, error);
 }
