@@ -1623,6 +1623,7 @@ typedef struct {
     uint32_t out[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
     uint32_t conflicts[SH4_VIR_MAX_VALUES][SH4_LIVE_WORDS];
     uint32_t affinity[SH4_VIR_MAX_VALUES][SH4_LIVE_WORDS];
+    unsigned char has_affinity[SH4_VIR_MAX_VALUES];
     int color[SH4_VIR_MAX_VALUES];
 } sh4_vir_liveness_t;
 
@@ -1736,6 +1737,7 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
                 if (a != d && l->values[a] && l->values[d]) {
                     sh4_live_set(l->affinity[a], d);
                     sh4_live_set(l->affinity[d], a);
+                    l->has_affinity[a] = l->has_affinity[d] = 1;
                 }
             }
         }
@@ -1750,7 +1752,7 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
         int color = 0;
         while (sh4_live_test(unavailable, color))
             color++;
-        for (int prev = 0; prev < id; prev++)
+        for (int prev = 0; l->has_affinity[id] && prev < id; prev++)
             if (l->color[prev] >= 0 && l->color[prev] < 6 &&
                 sh4_live_test(l->affinity[id], prev) &&
                 !sh4_live_test(unavailable, l->color[prev])) {
@@ -1765,7 +1767,7 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
      * halves of the triangular interference graph.
      */
     for (int id = 0; id < s->value_count; id++) {
-        if (l->color[id] < 0 || l->color[id] >= 6)
+        if (!l->has_affinity[id] || l->color[id] < 0 || l->color[id] >= 6)
             continue;
         int score[6] = {0};
         unsigned int blocked = 0;
