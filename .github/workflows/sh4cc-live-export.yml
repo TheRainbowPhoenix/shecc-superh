@@ -1,0 +1,22 @@
+name: Temporary SH4CC live source export
+on:
+  push:
+    branches: [sh4cc]
+    paths: [.github/workflows/sh4cc-live-export.yml]
+permissions: { contents: read }
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: sh4cc
+      - run: |
+          mkdir -p artifact
+          tar -czf artifact/current-sh4cc-source.tar.gz --exclude=.git --exclude=out --exclude=artifact .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-dev-source-local-only
+          path: artifact/current-sh4cc-source.tar.gz
+          retention-days: 1
