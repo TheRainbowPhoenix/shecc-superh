@@ -61,6 +61,7 @@ typedef struct {
     int root_count;
     int block_words[SH4_VIR_MAX_BLOCKS];
     unsigned char switch_kind[SH4_VIR_MAX_BLOCKS]; /* head=1, skipped=2 */
+    int switch_selector[SH4_VIR_MAX_BLOCKS];
     sh4_vir_fixup_t fixups[SH4_VIR_MAX_FIXUPS];
     int fixup_count;
     int save_pr;
@@ -1384,6 +1385,7 @@ static void sh4_vir_plan_switches(sh4_vir_state_t *s,
             !sh4_vir_switch_plan(s, b, &plan, true))
             continue;
         s->switch_kind[b->id] = 1;
+        s->switch_selector[b->id] = plan.selector->id;
         for (int i = 1; i < plan.count; i++)
             s->switch_kind[plan.blocks[i]->id] = 2;
     }
@@ -1704,7 +1706,9 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             else
                 continue;
             int end = begin;
-            if (sh4_live_test(l->out[b->id], id))
+            if (sh4_live_test(l->out[b->id], id) ||
+                (s->switch_kind[b->id] == 1 &&
+                 s->switch_selector[b->id] == id))
                 end = b->next_order;
             for (const vir_use_t *u = v->uses; u; u = u->next)
                 if (vir_use_block(u) == b && vir_use_order(u) > end)
@@ -1831,6 +1835,10 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
             *error = "too many VIR blocks";
             return -1;
         }
+    /* A synthesized table consumes its selector at the terminator,
+     * later than the original first equality test. Protect that range.
+     */
+    sh4_vir_plan_switches(s, graph);
     next_local_slot = sh4_vir_allocate_values(s, graph);
     s->stack_root_base = next_local_slot;
 
@@ -1892,7 +1900,6 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
     }
 
 
-    sh4_vir_plan_switches(s, graph);
     sh4_vir_prologue(s);
     int k = 0;
     for (const vir_value_t *p = graph->blocks->params; p; p = p->param_next) {
