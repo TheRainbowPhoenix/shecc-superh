@@ -100,7 +100,25 @@ CASES = {
     *p = 19;
     return x + *p;
 }
-""", 38),
+""", 38),    "direct_call": ("""int add3(int x) { return x + 3; }
+int main(void) { volatile int y = 4; return add3(y) * 2; }
+""", 14),
+    "nested_call": ("""int add(int x,int y) { return x+y; }
+int mul(int x,int y) { return x*y; }
+int main(void) { volatile int x=4; return add(x,mul(3,7)); }
+""", 25),
+    "factorial_recursion": ("""int fact(int n) {
+    if (n <= 1) return 1;
+    return n * fact(n - 1);
+}
+int main(void) { volatile int n = 5; return fact(n); }
+""", 120),
+    "fibonacci_recursion": ("""int fib(int n) {
+    if (n <= 1) return n;
+    return fib(n - 1) + fib(n - 2);
+}
+int main(void) { volatile int n = 7; return fib(n); }
+""", 13),
 }
 
 
