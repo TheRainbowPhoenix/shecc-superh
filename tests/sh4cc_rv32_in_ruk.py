@@ -149,7 +149,7 @@ def main():
                                   "loaded_image_bytes",
                                   "image_headroom_bytes"):
                         match = re.search(
-                            r"sh4cc-memory:\\s*" + field + r"=(\\d+)",
+                            r"sh4cc-memory:\s*" + field + r"=(\d+)",
                             stat_log)
                         if not match:
                             raise AssertionError(
