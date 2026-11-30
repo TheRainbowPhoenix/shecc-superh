@@ -30,6 +30,7 @@
 typedef struct {
     int site;
     int target;
+    int table_base; /* -1 for BRA, otherwise signed byte offset from table */
 } sh4_vir_fixup_t;
 
 typedef struct {
@@ -59,6 +60,7 @@ typedef struct {
     int root_slots[SH4_VIR_MAX_VALUES]; /* Root ID -> sized stack allocation */
     int root_count;
     int block_words[SH4_VIR_MAX_BLOCKS];
+    unsigned char switch_kind[SH4_VIR_MAX_BLOCKS]; /* head=1, skipped=2 */
     sh4_vir_fixup_t fixups[SH4_VIR_MAX_FIXUPS];
     int fixup_count;
     int save_pr;
@@ -100,6 +102,7 @@ static int sh4_vir_add_fixup(sh4_vir_state_t *s, int site, int target)
         return -1;
     }
     s->fixups[s->fixup_count].site = site;
+    s->fixups[s->fixup_count].table_base = -1;
     s->fixups[s->fixup_count++].target = target;
     return 0;
 }
@@ -1145,6 +1148,238 @@ static void sh4_vir_jump(sh4_vir_state_t *s, const vir_edge_t *edge,
     sh4_vir_add_fixup(s, site, edge->to->id);
 }
 
+/* Dense equality chains arise from the shared C switch lowering.
+ * Recognize only tests of the exact same SSA selector. Intermediate
+ * blocks must have one predecessor, no effects or parameters, and no
+ * values escaping the test. This also handles equivalent if/else chains.
+ */
+#define SH4_SWITCH_CASES 32
+#define SH4_SWITCH_SPAN 64
+typedef struct {
+    const vir_value_t *selector;
+    const vir_block_t *blocks[SH4_SWITCH_CASES];
+    const vir_edge_t *matches[SH4_SWITCH_CASES];
+    const vir_edge_t *otherwise;
+    int32_t keys[SH4_SWITCH_CASES];
+    int32_t low;
+    int span;
+    int count;
+} sh4_vir_switch_t;
+
+static bool sh4_vir_switch_test(const vir_block_t *b,
+                               const vir_value_t **selector,
+                               int32_t *key,
+                               const vir_edge_t **match,
+                               const vir_edge_t **miss)
+{
+    if (b->terminator != VIR_TERM_BRANCH || !b->true_edge ||
+        !b->false_edge)
+        return false;
+    const vir_value_t *v = b->branch_condition;
+    bool invert = false;
+    while (v && v->block == b) {
+        if (v->opcode == VIR_OP_ZEXT && sh4_vir_boolean(v->op0)) {
+            v = v->op0;
+            continue;
+        }
+        if (v->opcode != VIR_OP_EQ && v->opcode != VIR_OP_BITXOR)
+            return false;
+        const vir_value_t *lhs = v->op0, *rhs = v->op1;
+        if (!lhs || !rhs)
+            return false;
+        if (lhs->opcode == VIR_OP_CONST) {
+            const vir_value_t *tmp = lhs;
+            lhs = rhs;
+            rhs = tmp;
+        }
+        if (rhs->opcode != VIR_OP_CONST || lhs->opcode == VIR_OP_CONST)
+            return false;
+        if (rhs->constant <= 1 && sh4_vir_boolean(lhs) &&
+            (v->opcode == VIR_OP_EQ || rhs->constant == 1)) {
+            invert ^= v->opcode == VIR_OP_BITXOR || rhs->constant == 0;
+            v = lhs;
+            continue;
+        }
+        if (v->opcode != VIR_OP_EQ || lhs->type != VIR_TYPE_I32)
+            return false;
+        *selector = lhs;
+        *key = (int32_t) (uint32_t) rhs->constant;
+        *match = invert ? b->false_edge : b->true_edge;
+        *miss = invert ? b->true_edge : b->false_edge;
+        return true;
+    }
+    return false;
+}
+
+static bool sh4_vir_switch_pure(const vir_block_t *b,
+                                const vir_edge_t *incoming)
+{
+    if (b->params || b->effects || b->incoming != incoming ||
+        incoming->next_incoming || incoming->arg_count)
+        return false;
+    for (const vir_value_t *v = b->head; v; v = v->next) {
+        if (v->opcode != VIR_OP_CONST && v->opcode != VIR_OP_EQ &&
+            v->opcode != VIR_OP_ZEXT && v->opcode != VIR_OP_BITXOR)
+            return false;
+        for (const vir_use_t *u = v->uses; u; u = u->next)
+            if (vir_use_block(u) != b || u->kind == VIR_USE_EDGE)
+                return false;
+    }
+    return true;
+}
+
+static bool sh4_vir_switch_plan(sh4_vir_state_t *s,
+                                const vir_block_t *head,
+                                sh4_vir_switch_t *plan,
+                                bool planning)
+{
+    const vir_block_t *b = head;
+    const vir_edge_t *previous = NULL;
+    int32_t low = 0, high = 0;
+    memset(plan, 0, sizeof(*plan));
+    while (b && plan->count < SH4_SWITCH_CASES) {
+        const vir_value_t *selector;
+        const vir_edge_t *match, *miss;
+        int32_t key;
+        if (b != head &&
+            ((planning ? s->switch_kind[b->id] != 0 :
+                         s->switch_kind[b->id] != 2) ||
+             !sh4_vir_switch_pure(b, previous)))
+            break;
+        if (!sh4_vir_switch_test(b, &selector, &key, &match, &miss) ||
+            (plan->count && selector != plan->selector))
+            break;
+        /* Duplicate labels or a cycle are not a dense dispatch chain. */
+        for (int i = 0; i < plan->count; i++)
+            if (plan->keys[i] == key || plan->blocks[i] == b)
+                return false;
+        int i = plan->count++;
+        plan->blocks[i] = b;
+        plan->matches[i] = match;
+        plan->keys[i] = key;
+        plan->selector = selector;
+        plan->otherwise = miss;
+        if (!i || key < low)
+            low = key;
+        if (!i || key > high)
+            high = key;
+        previous = miss;
+        b = miss->to;
+    }
+    int64_t span = (int64_t) high - low + 1;
+    if (plan->count < 4 || span > SH4_SWITCH_SPAN ||
+        span > 2 * plan->count)
+        return false;
+    /* No table destination may bypass a skipped test's entry. A normal
+     * case target can be the head itself (loop) but not a skipped block.
+     */
+    for (int i = 1; i < plan->count; i++) {
+        if (plan->otherwise->to == plan->blocks[i])
+            return false;
+        for (int j = 0; j < plan->count; j++)
+            if (plan->matches[j]->to == plan->blocks[i])
+                return false;
+    }
+    plan->low = low;
+    plan->span = (int) span;
+    return true;
+}
+
+static void sh4_vir_plan_switches(sh4_vir_state_t *s,
+                                  const vir_function_t *graph)
+{
+    memset(s->switch_kind, 0, sizeof(s->switch_kind));
+    for (const vir_block_t *b = graph->blocks; b; b = b->next) {
+        sh4_vir_switch_t plan;
+        if (s->switch_kind[b->id] ||
+            !sh4_vir_switch_plan(s, b, &plan, true))
+            continue;
+        s->switch_kind[b->id] = 1;
+        for (int i = 1; i < plan.count; i++)
+            s->switch_kind[plan.blocks[i]->id] = 2;
+    }
+}
+
+static void sh4_vir_patch_table(sh4cc_compiler *c, int site,
+                                int base, int target)
+{
+    int delta = (target - base) * 2;
+    if (site < 0 || site >= c->length || delta < -32768 || delta > 32767)
+        sc_fail(c, "SH4 switch table offset exceeds signed word reach");
+    else
+        c->words[site] = (uint16_t) delta;
+}
+
+static void sh4_vir_switch_emit(sh4_vir_state_t *s,
+                                 const sh4_vir_switch_t *plan)
+{
+    sh4cc_compiler *c = &s->code;
+    const vir_edge_t *entries[SH4_SWITCH_SPAN];
+    sh4_vir_flush_pool(s, true);
+    for (int i = 0; i < plan->span; i++)
+        entries[i] = plan->otherwise;
+    for (int i = 0; i < plan->count; i++)
+        entries[(int) ((int64_t) plan->keys[i] - plan->low)] =
+            plan->matches[i];
+
+    /* Unsigned bounds check after modular subtraction handles negative
+     * minima, signed extremes, and out-of-range unsigned selectors.
+     */
+    sh4_vir_load(s, plan->selector);
+    if (plan->low >= -127 && plan->low <= 128) {
+        if (plan->low)
+            sc_emit(c, sh4_add_imm8(0, -(int) plan->low));
+    } else {
+        sc_emit(c, sh4_mov_rr(0, 1));
+        sc_const(c, (uint32_t) plan->low);
+        sc_emit(c, sh4_sub_rr(0, 1));
+        sc_emit(c, sh4_mov_rr(1, 0));
+    }
+    sc_emit(c, sh4_mov_imm8(1, plan->span - 1));
+    sc_emit(c, 0x3016); /* cmp/hi r1,r0: index > last */
+    sc_emit(c, 0x8b01); /* bf +1: in range, skip BRA + slot */
+    int default_jump = sc_bra(c, -1);
+
+    sc_emit(c, 0x4000); /* shll r0: word table byte index */
+    sc_emit(c, sh4_mov_rr(0, 1));
+    int mova = sc_emit(c, 0xc700); /* aligned table base */
+    sc_emit(c, sh4_mov_rr(0, 2));
+    sc_emit(c, sh4_mov_rr(1, 0));
+    sc_emit(c, 0x002d); /* mov.w @(r0,r2),r0 (signed offset) */
+    sc_emit(c, sh4_add_rr(2, 0));
+    sc_emit(c, 0x402b); /* jmp @r0 */
+    sc_emit(c, sh4_nop());
+    if (c->length & 1)
+        sc_emit(c, sh4_nop());
+    int table = c->length;
+    int disp = (table * 2 - ((mova * 2 + 4) & -4)) / 4;
+    if (mova < 0 || disp < 0 || disp > 255) {
+        sc_fail(c, "SH4 switch MOVA table outside reach");
+        return;
+    }
+    c->words[mova] = (uint16_t) (0xc700u | disp);
+    for (int i = 0; i < plan->span; i++)
+        sc_emit(c, 0);
+
+    /* The default path and holes share a stub. Direct case entries can
+     * target blocks; edges with phi arguments run their own copy stub.
+     */
+    int default_stub = c->length;
+    sc_patch(c, default_jump, default_stub);
+    sh4_vir_jump(s, plan->otherwise, c->length);
+    for (int i = 0; i < plan->span && !c->error; i++) {
+        const vir_edge_t *edge = entries[i];
+        if (edge == plan->otherwise) {
+            sh4_vir_patch_table(c, table + i, table, default_stub);
+        } else if (edge->arg_count) {
+            sh4_vir_patch_table(c, table + i, table, c->length);
+            sh4_vir_jump(s, edge, c->length);
+        } else if (!sh4_vir_add_fixup(s, table + i, edge->to->id)) {
+            s->fixups[s->fixup_count - 1].table_base = table;
+        }
+    }
+}
+
 static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
 {
     sh4cc_compiler *c = &s->code;
@@ -1199,6 +1434,15 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
 
     if (c->length != slot_end)
         slot_floor = c->length;
+    if (s->switch_kind[block->id] == 1) {
+        sh4_vir_switch_t plan;
+        if (!sh4_vir_switch_plan(s, block, &plan, false)) {
+            sc_fail(c, "SH4 switch plan changed during emission");
+            return;
+        }
+        sh4_vir_switch_emit(s, &plan);
+        return;
+    }
     switch (block->terminator) {
     case VIR_TERM_RETURN:
         if (block->return_value)
@@ -1505,6 +1749,7 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
     }
 
 
+    sh4_vir_plan_switches(s, graph);
     sh4_vir_prologue(s);
     int k = 0;
     for (const vir_value_t *p = graph->blocks->params; p; p = p->param_next) {
@@ -1521,6 +1766,8 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
         return -1;
     }
     for (const vir_block_t *b = graph->blocks; b; b = b->next) {
+        if (s->switch_kind[b->id] == 2)
+            continue;
         sh4_vir_block(s, b);
         if (s->code.error)
             break;
@@ -1537,7 +1784,11 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
             sc_fail(&s->code, "SH4 VIR branch to nonexistent block");
             break;
         }
-        sc_patch(&s->code, fix->site, s->block_words[fix->target]);
+        if (fix->table_base < 0)
+            sc_patch(&s->code, fix->site, s->block_words[fix->target]);
+        else
+            sh4_vir_patch_table(&s->code, fix->site, fix->table_base,
+                                s->block_words[fix->target]);
     }
     if (s->code.error) {
         *error = s->code.error;

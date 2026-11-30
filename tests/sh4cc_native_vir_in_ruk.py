@@ -585,6 +585,58 @@ int main(void)
     return probe(a,b) + probe(b,a);
 }
 """, 19),
+    "switch_dense_table": ("""int dispatch(int x)
+{
+    switch (x) {
+    case 3: return 19;
+    case -2: return 7;
+    case 0: return 13;
+    case -1: return 11;
+    case 4: return 23;
+    case 2: return 17;
+    default: return 29;
+    }
+}
+int main(void)
+{
+    volatile int a = -2, b = 4, c = 1, d = -3, e = 5, f = 2;
+    return dispatch(a) + dispatch(b) + dispatch(c) +
+           dispatch(d) + dispatch(e) + dispatch(f);
+}
+""", 134),
+    "switch_table_phi": ("""int main(void)
+{
+    volatile int n = 8;
+    int total = 0;
+    for (int i = 0; i < n; i++) {
+        switch (i - 2) {
+        case -2: total += 3; break;
+        case -1: total += 5;
+        case 0: total += 7; break;
+        case 1: total += 11; break;
+        case 3: total += 13; break;
+        default: total += 17; break;
+        }
+    }
+    return total;
+}
+""", 97),
+    "switch_sparse_chain": ("""int dispatch(int x)
+{
+    switch (x) {
+    case -100: return 3;
+    case 0: return 5;
+    case 100: return 7;
+    case 1000: return 11;
+    default: return 13;
+    }
+}
+int main(void)
+{
+    volatile int a = 1000, b = -100, c = 500;
+    return dispatch(a) + dispatch(b) + dispatch(c);
+}
+""", 27),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
@@ -679,6 +731,20 @@ def main():
                         f"{name}/{mode}: SuperH EDL differs from host "
                         f"shecc VIR output: {len(actual)} != {len(oracle)}")
                 EDLImage(actual)
+                if name in ("switch_dense_table", "switch_sparse_chain"):
+                    text_at = int.from_bytes(actual[56:60], "big")
+                    text_len = int.from_bytes(actual[68:72], "big")
+                    text = actual[text_at:text_at + text_len - 4]
+                    # Require an actual indexed word-table load and JMP,
+                    # not merely equivalent execution of a branch chain.
+                    words = [int.from_bytes(text[i:i + 2], "big")
+                             for i in range(0, len(text), 2)]
+                    has_table = any(words[i:i + 3] == [0x002d, 0x302c, 0x402b]
+                                    for i in range(len(words) - 2))
+                    if name == "switch_dense_table" and mode == "O2":
+                        assert has_table, (name, mode, "missing jump table")
+                    if name == "switch_sparse_chain":
+                        assert not has_table, (name, mode, "sparse jump table")
                 if name == "literal_pool_reuse":
                     # The reciprocal 0x24924924 must be shared by both
                     # MOV.L PC-relative instructions, not two islands.
@@ -710,7 +776,8 @@ def main():
                         "factorial_recursion", "string_literal",
                         "const_byte_table", "const_struct_table",
                         "global_string_pointer", "literal_pool_reuse",
-                        "literal_pool_span", "literal_pool_cross_blocks"):
+                        "literal_pool_span", "literal_pool_cross_blocks",
+                        "switch_dense_table", "switch_table_phi"):
                     relocated_program = Shifted()
                     rel_services = EDLServices(
                         relocated_program, directory, image,
