@@ -146,9 +146,11 @@ static void sh4_vir_prologue(sh4_vir_state_t *s)
         size -= part;
     }
     sc_emit(c, sh4_mov_rr(15, 14));
+
     /* SH4 @(disp4,Rm) encodes 16 consecutive 32-bit frame slots in one
      * instruction. Five preserved bank registers make 80 additional slots
-     * single-instruction loads/stores instead of address calculations. */
+     * single-instruction loads/stores instead of address calculations.
+     */
     for (int bank = 0; bank < s->bank_count; bank++) {
         int reg = 8 + bank;
         int bytes = 64 * (bank + 1);
@@ -176,7 +178,7 @@ static void sh4_vir_epilogue(sh4_vir_state_t *s)
     }
     for (int reg = 7 + s->bank_count; reg >= 8; reg--)
         sc_emit(c, (uint16_t) (0x60f6u | (reg << 8))); /* restore bank */
-    sc_emit(c, 0x6ef6); /* mov.l @r15+,r14 */
+    sc_emit(c, 0x6ef6);                                /* mov.l @r15+,r14 */
     sc_emit(c, sh4_rts());
     sc_emit(c, sh4_nop());
 }
@@ -290,9 +292,11 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
         return false;
     u = (uint32_t) v->op1->constant;
     signed_value = (int32_t) u;
-    /* Power-of-two unsigned division and remainder are native SH4 shifts
-     * and a single AND immediate, not a 32-iteration software divider.
-     * Invariant small powers of two are common in array/index arithmetic. */
+
+    /* Power-of-two unsigned division and remainder are native SH4 shifts and a
+     * single AND immediate, not a 32-iteration software divider. Invariant
+     * small powers of two are common in array/index arithmetic.
+     */
     if (u && !(u & (u - 1)) && v->opcode == VIR_OP_UDIV) {
         int shift = 0;
         for (uint32_t x = u; x > 1; x >>= 1)
@@ -314,8 +318,7 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
             sc_emit(c, 0x4001); /* shlr r0 */
         return true;
     }
-    if (u && u <= 256 && !(u & (u - 1)) &&
-        v->opcode == VIR_OP_UREM) {
+    if (u && u <= 256 && !(u & (u - 1)) && v->opcode == VIR_OP_UREM) {
         sh4_vir_load(s, v->op0);
         sc_emit(c, (uint16_t) (0xc900u | (u - 1))); /* and #mask,r0 */
         return true;
@@ -465,8 +468,9 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
         case VIR_OP_SHL:
         case VIR_OP_ASHR:
         case VIR_OP_LSHR:
-            /* SHAD is signed, SHLD logical; negative counts shift right.
-             * The two-operand SH4 form operates on R1 and returns it in R0. */
+            /* SHAD is signed, SHLD logical; negative counts shift right. The
+             * two-operand SH4 form operates on R1 and returns it in R0.
+             */
             if (v->opcode != VIR_OP_SHL)
                 sc_emit(c, 0x600b); /* neg r0,r0 */
             sc_emit(c, v->opcode == VIR_OP_ASHR ? 0x410c : 0x410d);

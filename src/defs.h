@@ -73,7 +73,8 @@
 #define MAX_BB_DOM_SUCC 64
 #ifdef SH4CC_EDL_SMALL_ARENAS
 /* Small-input experimental shecc frontend/SSA target under RuK Toybox EDL.
- * Bounds apply to the entire target buffer, never to an individual function. */
+ * Bounds apply to the entire target buffer, never to an individual function.
+ */
 #define MAX_CODE 16384
 #define MAX_DATA 8192
 #define MAX_SYMTAB 8192
