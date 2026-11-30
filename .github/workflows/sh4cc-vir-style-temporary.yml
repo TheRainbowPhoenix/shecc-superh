@@ -1,0 +1,39 @@
+name: Temporary SH4 VIR code formatter
+on:
+  push:
+    branches: [sh4cc]
+    paths: [.github/workflows/sh4cc-vir-style-temporary.yml]
+permissions:
+  contents: write
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: sh4cc
+      - uses: ./.github/actions/setup-build-env
+        with:
+          architecture: x64
+          link-mode: static
+          github-token: ${{ github.token }}
+          style-tools: 'true'
+      - name: Apply upstream clang-format-20 and commentflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(
+            src/codegen/sh4/bootstrap.c
+            src/codegen/sh4/vir.c
+            benchmarks/sh4cc/ssa_live_range_stress.c
+          )
+          commentflow -- "${files[@]}"
+          clang-format-20 -i "${files[@]}"
+          git add -- "${files[@]}"
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'Format native shecc SSA SH4 language and optimization improvements'
+            git push origin HEAD:sh4cc
+          fi
