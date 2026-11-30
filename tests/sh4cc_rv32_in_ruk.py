@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import io
 import json
+import re
 import struct
 import subprocess
 import sys
@@ -142,21 +143,33 @@ def main():
                             "Same compiler EDL failed at 0x8c700000: " +
                             relocated_output.getvalue())
                     stat_log = relocated_output.getvalue()
-                    for field in ("heap_peak_bytes",
+                    memory = {}
+                    for field in ("heap_peak_bytes", "heap_alloc_failures",
                                   "stack_used_sampled_bytes",
                                   "loaded_image_bytes",
                                   "image_headroom_bytes"):
-                        if field not in stat_log:
+                        match = re.search(
+                            r"sh4cc-memory:\\s*" + field + r"=(\\d+)",
+                            stat_log)
+                        if not match:
                             raise AssertionError(
                                 "Native SH4 EDL omitted memory telemetry: " +
                                 stat_log)
+                        memory[field] = int(match.group(1))
+                    if (memory["heap_peak_bytes"] > 380000 or
+                            memory["heap_alloc_failures"] != 0 or
+                            memory["stack_used_sampled_bytes"] >= 65536 or
+                            memory["image_headroom_bytes"] < 32768):
+                        raise AssertionError(
+                            f"Unsafe SH4 resident memory use: {memory}")
                     results.append({
                         "case": name, "optimizer": mode,
                         "status": "PASS-RELOCATED",
                         "load_base": "0x8c700000",
                         "sh4_compile_steps": alt_steps,
                         "elf_bytes": len(expected),
-                        "equal_to_host": True
+                        "equal_to_host": True,
+                        "memory": memory,
                     })
                     print("PASS relocatable same RV32 compiler EDL "
                           "at default and 0x8c700000", flush=True)
