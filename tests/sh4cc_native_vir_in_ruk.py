@@ -162,6 +162,80 @@ int main(void) {
     return counter;
 }
 """, 10),
+    "string_literal": ("""int main(void)
+{
+    const char *message = "RISC-V and SH4";
+    volatile int index = 5;
+    return message[index] + message[0];
+}
+""", 168),
+    "embedded_nul_string": ("""int main(void)
+{
+    const unsigned char *message = "ab\\0cd";
+    volatile int index = 3;
+    return message[index + 1] + message[1] + message[2];
+}
+""", 198),
+    "const_byte_table": ("""static const unsigned char table[7] =
+    {3, 5, 7, 9, 11, 13, 17};
+int main(void)
+{
+    volatile int index = 4;
+    return table[index] + table[6];
+}
+""", 28),
+    "const_word_table": ("""static const int table[6] =
+    {1, 4, 9, 16, 25, 36};
+int main(void)
+{
+    volatile int index = 4;
+    return table[index] + table[2];
+}
+""", 34),
+    "struct_fields": ("""struct Pair { unsigned char a; short b; int c; };
+int main(void)
+{
+    struct Pair pair;
+    pair.a = 241;
+    pair.b = -17;
+    pair.c = 29;
+    struct Pair *p = &pair;
+    return p->a + p->b + p->c;
+}
+""", 253),
+    "global_struct": ("""struct Packet { int x; unsigned char y; int z; };
+struct Packet packet;
+int main(void)
+{
+    packet.x = 9;
+    packet.y = 10;
+    packet.z = 31;
+    return packet.x + packet.y + packet.z;
+}
+""", 50),
+    "switch_fallthrough": ("""int main(void)
+{
+    volatile int count = 9;
+    int result = 0;
+    for (int i = 0; i < count; i++) {
+        switch (i & 3) {
+        case 0: result += 3; break;
+        case 1: result += 5;
+        case 2: result += 7; break;
+        default: result += 11; break;
+        }
+    }
+    return result;
+}
+""", 69),
+    "string_function_call": ("""int sum_ascii(const char *p)
+{
+    int total = 0;
+    for (int i = 0; i < 3; i++) total += p[i];
+    return total;
+}
+int main(void) { return sum_ascii("ABC"); }
+""", 198),
 }
 
 
