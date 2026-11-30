@@ -41,6 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           make ARCH=riscv USE_QEMU=0 out/shecc
+          make ARCH=riscv USE_QEMU=0 sh4-vir
           out/shecc --help >/dev/null || true
           command -v sh4a_nofpueb-elf-gcc
       - name: Cross-build same full shecc source for SH4BE Toybox
@@ -75,6 +76,42 @@ jobs:
             --edl artifacts/riscv-on-sh4/shecc-rv32-sh4.edl \
             --host out/shecc \
             --out artifacts/riscv-on-sh4/results.json
+      - name: Cross-build full VIR-optimizing shecc SH4 backend as SH4 EDL
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh4a_nofpueb-elf-gcc -std=c99 -Os -fwrapv \
+            -ffunction-sections -fdata-sections \
+            -DSH4CC_EDL_SMALL_ARENAS -DSH4CC_VIR_EXPERIMENT \
+            -Dmain=shecc_rv32_main \
+            -c src/main.c -o artifacts/riscv-on-sh4/shecc-full-vir-sh4.o
+          sh4a_nofpueb-elf-gcc -static -nostartfiles \
+            -Wl,--gc-sections,--allow-multiple-definition \
+            -Wl,-e,_edl_main -Wl,--section-start=.text=0x8c800000 \
+            artifacts/riscv-on-sh4/shecc-full-vir-sh4.o \
+            artifacts/riscv-on-sh4/bridge.o -lc -lgcc \
+            -o artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf
+          sh4a_nofpueb-elf-size artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf
+          python3 tools/sh4cc_rv32_native_pack.py \
+            artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf \
+            artifacts/riscv-on-sh4/shecc-full-vir-sh4.edl
+      - name: Full original shecc SSA/VIR->SH4 optimized EDL executed in RuK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/sh4cc_native_vir_in_ruk.py \
+            --ruk dependencies/ruk \
+            --compiler-edl artifacts/riscv-on-sh4/shecc-full-vir-sh4.edl \
+            --host-sh4 out/shecc-sh4-vir \
+            --report artifacts/riscv-on-sh4/sh4-vir-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: experimental-full-shecc-ssa-sh4-backend-on-sh4
+          path: |
+            artifacts/riscv-on-sh4/shecc-full-vir-sh4.edl
+            artifacts/riscv-on-sh4/sh4-vir-results.json
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: always()
         with:
