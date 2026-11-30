@@ -69,6 +69,38 @@ CASES = {
     return ((q ^ shifted) & 255u) + (right + 64) + cmp;
 }
 """, 45),
+    "array_pointer": ("""int main(void)
+{
+    volatile int index = 2;
+    int a[5];
+    for (int i = 0; i < 5; i = i + 1)
+        a[i] = i * 7 + 3;
+    int *p = a;
+    return p[index] + a[4];
+}
+""", 48),
+    "byte_word_pointer": ("""int main(void)
+{
+    volatile int index = 1;
+    unsigned char bytes[3];
+    unsigned short words[3];
+    bytes[0] = 1;
+    bytes[1] = 250;
+    bytes[2] = 3;
+    words[0] = 100;
+    words[1] = 40000;
+    words[2] = 30;
+    return ((int) bytes[index] + (int) words[index]) & 255;
+}
+""", 58),
+    "aliased_scalar": ("""int main(void)
+{
+    volatile int x = 2;
+    int *p = (int *) &x;
+    *p = 19;
+    return x + *p;
+}
+""", 38),
 }
 
 
