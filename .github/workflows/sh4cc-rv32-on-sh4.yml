@@ -58,15 +58,18 @@ jobs:
             -c tools/sh4cc_rv32_edl_bridge.c \
             -o artifacts/riscv-on-sh4/bridge.o
           sh4a_nofpueb-elf-gcc -static -nostartfiles \
-            -Wl,--gc-sections,--allow-multiple-definition \
+            -Wl,--emit-relocs,--gc-sections,--allow-multiple-definition \
             -Wl,-e,_edl_main -Wl,--section-start=.text=0x8c800000 \
             artifacts/riscv-on-sh4/shecc-rv32-sh4.o \
             artifacts/riscv-on-sh4/bridge.o -lc -lgcc \
             -o artifacts/riscv-on-sh4/shecc-rv32-sh4.elf
           sh4a_nofpueb-elf-size artifacts/riscv-on-sh4/shecc-rv32-sh4.elf
+          sh4a_nofpueb-elf-objcopy --strip-debug \
+            artifacts/riscv-on-sh4/shecc-rv32-sh4.elf
           python3 tools/sh4cc_rv32_native_pack.py \
             artifacts/riscv-on-sh4/shecc-rv32-sh4.elf \
-            artifacts/riscv-on-sh4/shecc-rv32-sh4.edl
+            artifacts/riscv-on-sh4/shecc-rv32-sh4.edl \
+            --report artifacts/riscv-on-sh4/rv32-relocations.json
       - name: Execute compiled SH4 shecc under RuK; compare full RV32 ELFs
         shell: bash
         run: |
@@ -86,15 +89,18 @@ jobs:
             -Dmain=shecc_rv32_main \
             -c src/main.c -o artifacts/riscv-on-sh4/shecc-full-vir-sh4.o
           sh4a_nofpueb-elf-gcc -static -nostartfiles \
-            -Wl,--gc-sections,--allow-multiple-definition \
+            -Wl,--emit-relocs,--gc-sections,--allow-multiple-definition \
             -Wl,-e,_edl_main -Wl,--section-start=.text=0x8c800000 \
             artifacts/riscv-on-sh4/shecc-full-vir-sh4.o \
             artifacts/riscv-on-sh4/bridge.o -lc -lgcc \
             -o artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf
           sh4a_nofpueb-elf-size artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf
+          sh4a_nofpueb-elf-objcopy --strip-debug \
+            artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf
           python3 tools/sh4cc_rv32_native_pack.py \
             artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf \
-            artifacts/riscv-on-sh4/shecc-full-vir-sh4.edl
+            artifacts/riscv-on-sh4/shecc-full-vir-sh4.edl \
+            --report artifacts/riscv-on-sh4/sh4-relocations.json
       - name: Full original shecc SSA/VIR->SH4 optimized EDL executed in RuK
         shell: bash
         run: |
@@ -111,6 +117,7 @@ jobs:
           path: |
             artifacts/riscv-on-sh4/shecc-full-vir-sh4.edl
             artifacts/riscv-on-sh4/sh4-vir-results.json
+            artifacts/riscv-on-sh4/sh4-relocations.json
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: always()
@@ -119,4 +126,5 @@ jobs:
           path: |
             artifacts/riscv-on-sh4/shecc-rv32-sh4.edl
             artifacts/riscv-on-sh4/results.json
+            artifacts/riscv-on-sh4/rv32-relocations.json
           if-no-files-found: warn
