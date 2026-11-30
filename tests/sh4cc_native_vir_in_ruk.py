@@ -662,7 +662,8 @@ int main(void)
 {
     volatile int seed = 5;
     int x = seed;
-    return f(&x, 7, 9, 2) + x;
+    int ret = f(&x, 7, 9, 2);
+    return ret + x;
 }
 """, 22),
     "signed_pow2_one": ("""int main(void)
