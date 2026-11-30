@@ -1,0 +1,79 @@
+name: Experimental full shecc RV32 on native SH4 RuK
+
+on:
+  push:
+    branches: [sh4cc]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shecc-rv32-sh4-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  full-riscv-inside-sh4:
+    name: SH4 ELF/EDL runs real SSA frontend and RV32 backend in RuK
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/classpaddev/hollyhock-3:v2.2.2
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.github_token }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/RuK
+          ref: 64994e99e96bc6cca59f28d30eddc800f3b51d5e
+          path: dependencies/ruk
+      - name: Build original shecc frontend and RV32 backend on host
+        shell: bash
+        run: |
+          set -euo pipefail
+          make ARCH=riscv USE_QEMU=0 out/shecc
+          out/shecc --help >/dev/null || true
+          command -v sh4a_nofpueb-elf-gcc
+      - name: Cross-build same full shecc source for SH4BE Toybox
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/riscv-on-sh4
+          sh4a_nofpueb-elf-gcc -std=c99 -Os -fwrapv \
+            -ffunction-sections -fdata-sections \
+            -DSH4CC_EDL_SMALL_ARENAS -Dmain=shecc_rv32_main \
+            -c src/main.c -o artifacts/riscv-on-sh4/shecc-rv32-sh4.o
+          sh4a_nofpueb-elf-gcc -std=c99 -Os \
+            -ffunction-sections -fdata-sections \
+            -c tools/sh4cc_rv32_edl_bridge.c \
+            -o artifacts/riscv-on-sh4/bridge.o
+          sh4a_nofpueb-elf-gcc -static -nostartfiles \
+            -Wl,--gc-sections,--allow-multiple-definition \
+            -Wl,-e,_edl_main -Wl,--section-start=.text=0x8c800000 \
+            artifacts/riscv-on-sh4/shecc-rv32-sh4.o \
+            artifacts/riscv-on-sh4/bridge.o -lc -lgcc \
+            -o artifacts/riscv-on-sh4/shecc-rv32-sh4.elf
+          sh4a_nofpueb-elf-size artifacts/riscv-on-sh4/shecc-rv32-sh4.elf
+          python3 tools/sh4cc_rv32_native_pack.py \
+            artifacts/riscv-on-sh4/shecc-rv32-sh4.elf \
+            artifacts/riscv-on-sh4/shecc-rv32-sh4.edl
+      - name: Execute compiled SH4 shecc under RuK; compare full RV32 ELFs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/sh4cc_rv32_in_ruk.py \
+            --ruk dependencies/ruk \
+            --edl artifacts/riscv-on-sh4/shecc-rv32-sh4.edl \
+            --host out/shecc \
+            --out artifacts/riscv-on-sh4/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: experimental-shecc-rv32-backend-executed-from-sh4
+          path: |
+            artifacts/riscv-on-sh4/shecc-rv32-sh4.edl
+            artifacts/riscv-on-sh4/results.json
+          if-no-files-found: warn
