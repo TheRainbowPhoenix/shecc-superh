@@ -230,6 +230,24 @@
       "expected": 20,
       "tier": "advanced",
       "require_vir": true
+    },
+    {
+      "name": "caller_saved_permute",
+      "expected": 70,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "caller_saved_loop",
+      "expected": 355,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "caller_saved_division",
+      "expected": 133,
+      "tier": "advanced",
+      "require_vir": true
     }
   ]
 }

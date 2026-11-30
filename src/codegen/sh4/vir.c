@@ -55,7 +55,7 @@ typedef struct {
     sh4cc_compiler code;
     int value_count;
     int stack_size;
-    bool leaf_regs; /* R4-R7 available only without calls or division. */
+    bool has_division; /* Division lowering clobbers R4-R7. */
     int root_slots[SH4_VIR_MAX_VALUES]; /* Root ID -> sized stack allocation */
     int block_words[SH4_VIR_MAX_BLOCKS];
     bool layout_fallthrough;
@@ -1134,97 +1134,6 @@ static uint16_t sh4_vir_take_slot(sh4_vir_state_t *s, int floor,
     return w;
 }
 
-static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
-{
-    sh4cc_compiler *c = &s->code;
-
-    if (vir_effect_is_load(effect->kind)) {
-        if (!effect->result || !effect->address) {
-            sc_fail(c, "malformed VIR load effect");
-            return;
-        }
-        int addr = s->fast_value[effect->address->id];
-        int dest = s->fast_value[effect->result->id];
-        if (!addr)
-            sh4_vir_load(s, effect->address);
-        switch (effect->result->type) {
-        case VIR_TYPE_I1:
-        case VIR_TYPE_I8:
-            sc_emit(c, (uint16_t) (0x6000u | (dest << 8) | (addr << 4)));
-            break;
-        case VIR_TYPE_I16:
-            sc_emit(c, (uint16_t) (0x6001u | (dest << 8) | (addr << 4)));
-            break;
-        case VIR_TYPE_I32:
-        case VIR_TYPE_PTR:
-            sc_emit(c, sh4_movl_load(addr, dest));
-            break;
-        default:
-            sc_fail(c, "unsupported SH4 typed load");
-            return;
-        }
-        if (!dest)
-            sh4_vir_store_value(s, effect->result->id);
-    } else if (vir_effect_is_store(effect->kind)) {
-        if (!effect->address || !effect->stored_value) {
-            sc_fail(c, "malformed VIR store effect");
-            return;
-        }
-        int src = s->fast_value[effect->stored_value->id];
-        int addr = s->fast_value[effect->address->id];
-        if (!src) {
-            sh4_vir_load_to(s, effect->stored_value, 1);
-            src = 1;
-        }
-        if (!addr)
-            sh4_vir_load(s, effect->address);
-        switch (effect->stored_value->type) {
-        case VIR_TYPE_I1:
-        case VIR_TYPE_I8:
-            sc_emit(c, (uint16_t) (0x2000u | (addr << 8) | (src << 4)));
-            break;
-        case VIR_TYPE_I16:
-            sc_emit(c, (uint16_t) (0x2001u | (addr << 8) | (src << 4)));
-            break;
-        case VIR_TYPE_I32:
-        case VIR_TYPE_PTR:
-            sc_emit(c, sh4_movl_store(src, addr));
-            break;
-        default:
-            sc_fail(c, "unsupported SH4 typed store");
-            return;
-        }
-    } else if (effect->kind == VIR_EFFECT_CALL) {
-        if (!effect->callee || effect->callee_value || effect->arg_count < 0 ||
-            effect->arg_count > 4 || s->call_count >= SH4_VIR_MAX_CALLS ||
-            (effect->signature && effect->signature->is_variadic)) {
-            sc_fail(c, "SH4 needs direct calls with <=4 scalar arguments");
-            return;
-        }
-        for (int i = 0; i < effect->arg_count; i++) {
-            if (!effect->args[i] ||
-                !sh4_vir_supported_type(effect->args[i]->type)) {
-                sc_fail(c, "unsupported SH4 argument type");
-                return;
-            }
-            sh4_vir_load_to(s, effect->args[i], 4 + i);
-        }
-        /* BSR writes PR, not the argument registers. The final argument
-         * move is independent of PR and visible to the callee on entry.
-         */
-        uint16_t slot = effect->arg_count ?
-                        sh4_vir_take_slot(s, c->length - 1, false) : sh4_nop();
-        int site = sc_emit(c, 0xb000); /* bsr callee */
-        sc_emit(c, slot);
-        s->callfix[s->call_count].site = site;
-        s->callfix[s->call_count++].callee = effect->callee;
-        if (effect->result)
-            sh4_vir_store_value(s, effect->result->id);
-    } else {
-        sc_fail(c, "unsupported VIR memory effect or indirect SH4 call");
-    }
-}
-
 /* Physical locations 0..15 are registers; 16+ are frame spill slots.
  * Only signed-byte constants are rematerialized. R3 is reserved for
  * breaking a parallel-copy cycle; R0 and R2 handle memory transfers.
@@ -1312,6 +1221,105 @@ static void sh4_vir_resolve_copies(sh4_vir_state_t *s,
         for (int i = 0; i < count; i++)
             if (copies[i].source == saved)
                 copies[i].source = SH4_COPY_TEMP;
+    }
+}
+
+static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
+{
+    sh4cc_compiler *c = &s->code;
+
+    if (vir_effect_is_load(effect->kind)) {
+        if (!effect->result || !effect->address) {
+            sc_fail(c, "malformed VIR load effect");
+            return;
+        }
+        int addr = s->fast_value[effect->address->id];
+        int dest = s->fast_value[effect->result->id];
+        if (!addr)
+            sh4_vir_load(s, effect->address);
+        switch (effect->result->type) {
+        case VIR_TYPE_I1:
+        case VIR_TYPE_I8:
+            sc_emit(c, (uint16_t) (0x6000u | (dest << 8) | (addr << 4)));
+            break;
+        case VIR_TYPE_I16:
+            sc_emit(c, (uint16_t) (0x6001u | (dest << 8) | (addr << 4)));
+            break;
+        case VIR_TYPE_I32:
+        case VIR_TYPE_PTR:
+            sc_emit(c, sh4_movl_load(addr, dest));
+            break;
+        default:
+            sc_fail(c, "unsupported SH4 typed load");
+            return;
+        }
+        if (!dest)
+            sh4_vir_store_value(s, effect->result->id);
+    } else if (vir_effect_is_store(effect->kind)) {
+        if (!effect->address || !effect->stored_value) {
+            sc_fail(c, "malformed VIR store effect");
+            return;
+        }
+        int src = s->fast_value[effect->stored_value->id];
+        int addr = s->fast_value[effect->address->id];
+        if (!src) {
+            sh4_vir_load_to(s, effect->stored_value, 1);
+            src = 1;
+        }
+        if (!addr)
+            sh4_vir_load(s, effect->address);
+        switch (effect->stored_value->type) {
+        case VIR_TYPE_I1:
+        case VIR_TYPE_I8:
+            sc_emit(c, (uint16_t) (0x2000u | (addr << 8) | (src << 4)));
+            break;
+        case VIR_TYPE_I16:
+            sc_emit(c, (uint16_t) (0x2001u | (addr << 8) | (src << 4)));
+            break;
+        case VIR_TYPE_I32:
+        case VIR_TYPE_PTR:
+            sc_emit(c, sh4_movl_store(src, addr));
+            break;
+        default:
+            sc_fail(c, "unsupported SH4 typed store");
+            return;
+        }
+    } else if (effect->kind == VIR_EFFECT_CALL) {
+        if (!effect->callee || effect->callee_value || effect->arg_count < 0 ||
+            effect->arg_count > 4 || s->call_count >= SH4_VIR_MAX_CALLS ||
+            (effect->signature && effect->signature->is_variadic)) {
+            sc_fail(c, "SH4 needs direct calls with <=4 scalar arguments");
+            return;
+        }
+        sh4_vir_copy_t args[4];
+        int count = 0;
+        for (int i = 0; i < effect->arg_count; i++) {
+            if (!effect->args[i] ||
+                !sh4_vir_supported_type(effect->args[i]->type)) {
+                sc_fail(c, "unsupported SH4 argument type");
+                return;
+            }
+            int source = sh4_vir_location(s, effect->args[i]);
+            if (source != 4 + i) {
+                args[count].source = source;
+                args[count].dest = 4 + i;
+                args[count++].constant = effect->args[i];
+            }
+        }
+        int start = c->length;
+        sh4_vir_resolve_copies(s, args, count);
+        /* The final actual argument move, if any, can fill the BSR slot.
+         * Identity-only arguments must not move a preceding instruction.
+         */
+        uint16_t slot = sh4_vir_take_slot(s, start, false);
+        int site = sc_emit(c, 0xb000); /* bsr callee */
+        sc_emit(c, slot);
+        s->callfix[s->call_count].site = site;
+        s->callfix[s->call_count++].callee = effect->callee;
+        if (effect->result)
+            sh4_vir_store_value(s, effect->result->id);
+    } else {
+        sc_fail(c, "unsupported VIR memory effect or indirect SH4 call");
     }
 }
 
@@ -1836,6 +1844,7 @@ typedef struct {
     } work;
     uint32_t conflicts[SH4_CONFLICT_WORDS];
     unsigned char has_affinity[SH4_VIR_MAX_VALUES];
+    uint32_t preserved[SH4_LIVE_WORDS];
     int color[SH4_VIR_MAX_VALUES];
 } sh4_vir_liveness_t;
 
@@ -1904,8 +1913,7 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
 {
     sh4_vir_liveness_t *l = &sh4_vir_live;
     int spills = 0;
-    int regs = s->leaf_regs ? 10 : 6;
-    int first_reg = s->leaf_regs ? 4 : 8;
+    const int regs = 10;
     memset(l, 0, sizeof(*l));
     memset(s->fast_value, 0, sizeof(s->fast_value));
     s->saved_regs = 0;
@@ -1969,6 +1977,28 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             for (const vir_use_t *u = v->uses; u; u = u->next)
                 if (vir_use_block(u) == b && vir_use_order(u) > end)
                     end = vir_use_order(u);
+            /* Calls consume arguments before clobbering R4-R7 and
+             * define their result afterwards. Division sequences use
+             * these registers internally, so reserve them at both
+             * endpoints as well as across the operation.
+             */
+            if (!sh4_live_test(l->preserved, id)) {
+                if (s->save_pr)
+                    for (const vir_effect_t *e = b->effects; e; e = e->next)
+                        if (e->kind == VIR_EFFECT_CALL &&
+                            begin < e->order && end > e->order) {
+                            sh4_live_set(l->preserved, id);
+                            break;
+                        }
+                if (s->has_division && !sh4_live_test(l->preserved, id))
+                    for (const vir_value_t *op = b->head; op; op = op->next)
+                        if (begin <= op->order && op->order <= end &&
+                            (op->opcode == VIR_OP_SDIV || op->opcode == VIR_OP_UDIV ||
+                             op->opcode == VIR_OP_SREM || op->opcode == VIR_OP_UREM)) {
+                            sh4_live_set(l->preserved, id);
+                            break;
+                        }
+            }
             for (int i = 0; i < count; i++)
                 if (begin <= last[i] && first[i] <= end) {
                     const vir_value_t *other = l->values[ids[i]];
@@ -2025,6 +2055,8 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
         uint32_t unavailable[(SH4_VIR_MAX_VALUES + 10 + 31) / 32] = {0};
         if (!l->values[id])
             continue;
+        if (sh4_live_test(l->preserved, id))
+            unavailable[0] |= 0x0fu; /* R4-R7 cannot survive this range */
         for (int prev = 0; prev < id; prev++)
             if (l->color[prev] >= 0 && sh4_live_test(l->conflicts, sh4_conflict_bit(id, prev)))
                 sh4_live_set(unavailable, l->color[prev]);
@@ -2049,7 +2081,7 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
         if (!l->has_affinity[id] || l->color[id] < 0 || l->color[id] >= regs)
             continue;
         int score[10] = {0};
-        unsigned int blocked = 0;
+        unsigned int blocked = sh4_live_test(l->preserved, id) ? 0x0fu : 0;
         for (int other = 0; other < s->value_count; other++) {
             int color = l->color[other];
             if (other == id || color < 0 || color >= regs)
@@ -2072,7 +2104,7 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
         if (color < 0)
             continue;
         if (color < regs) {
-            int reg = first_reg + color;
+            int reg = 4 + color;
             s->fast_value[id] = (unsigned char) reg;
             if (reg >= 8)
                 s->saved_regs |= 1u << (reg - 8);
@@ -2147,17 +2179,15 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
     }
     s->fixup_count = 0;
     s->save_pr = 0;
-    s->leaf_regs = true;
+    s->has_division = false;
     for (const vir_block_t *b = graph->blocks; b; b = b->next) {
         for (const vir_effect_t *e = b->effects; e; e = e->next)
-            if (e->kind == VIR_EFFECT_CALL) {
+            if (e->kind == VIR_EFFECT_CALL)
                 s->save_pr = 1;
-                s->leaf_regs = false;
-            }
         for (const vir_value_t *v = b->head; v; v = v->next)
             if (v->opcode == VIR_OP_SDIV || v->opcode == VIR_OP_UDIV ||
                 v->opcode == VIR_OP_SREM || v->opcode == VIR_OP_UREM)
-                s->leaf_regs = false; /* divider clobbers R4-R7 */
+                s->has_division = true;
     }
     s->value_count = graph->next_value_id;
     for (int i = 0; i < SH4_VIR_MAX_VALUES; i++)

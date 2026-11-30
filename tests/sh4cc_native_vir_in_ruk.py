@@ -869,6 +869,52 @@ int main(void)
     return tick(n);
 }
 """, 20),
+    "caller_saved_permute": ("""int combine(int a, int b, int c, int d)
+{
+    return a + 2*b + 3*c + 4*d;
+}
+int probe(int a, int b, int c, int d)
+{
+    int x = a+b, y = c+d;
+    int k = combine(d,b,a,c);
+    return k + 2*x + 3*y;
+}
+int main(void)
+{
+    volatile int seed = 2;
+    return probe(seed,seed+1,seed+2,seed+3);
+}
+""", 70),
+    "caller_saved_loop": ("""int step(int x, int y)
+{
+    return x*3 + y;
+}
+int main(void)
+{
+    volatile int seed = 2, n = 4;
+    int a = seed, b = seed+1;
+    for (int i = 0; i < n; i++) {
+        int t = a+i;
+        b = step(b,t);
+        a += i;
+    }
+    return a+b;
+}
+""", 355),
+    "caller_saved_division": ("""int probe(int a, int b, int c, int d)
+{
+    int x = a+b;
+    int q = a/b;
+    int r = a%7;
+    int t = c+d;
+    return x+3*q+r+t;
+}
+int main(void)
+{
+    volatile int a = 77, b = 6, c = 5, d = 9;
+    return probe(a,b,c,d);
+}
+""", 133),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
@@ -1048,7 +1094,8 @@ def main():
                         "global_string_pointer", "literal_pool_reuse",
                         "literal_pool_span", "literal_pool_cross_blocks",
                         "switch_dense_table", "switch_table_phi",
-                        "layout_pool_fallthrough"):
+                        "layout_pool_fallthrough", "caller_saved_permute",
+                        "caller_saved_loop"):
                     relocated_program = Shifted()
                     rel_services = EDLServices(
                         relocated_program, directory, image,
