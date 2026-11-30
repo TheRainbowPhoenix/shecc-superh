@@ -234,7 +234,7 @@ def main():
                 cpu = EXWord()
                 log = io.StringIO()
                 services = Writable(cpu, directory, compiler,
-                                    script="shecc-rv",
+                                    script="sh4cc-vir",
                                     args=commands, output=log)
                 symbols = run_edl(cpu, compiler, services)
                 compile_rc, compile_steps, _ = run(
@@ -284,7 +284,7 @@ def main():
                     shifted = Shifted()
                     shifted_log = io.StringIO()
                     moved_services = Writable(
-                        shifted, moved_dir, compiler, script="shecc-rv",
+                        shifted, moved_dir, compiler, script="sh4cc-vir",
                         args=("--sh4-out", src.name, basename),
                         output=shifted_log)
                     moved_symbols = run_edl(
@@ -320,7 +320,7 @@ def main():
         machine = EXWord()
         log = io.StringIO()
         service = Writable(
-            machine, directory, compiler, script="shecc-rv",
+            machine, directory, compiler, script="sh4cc-vir",
             args=("--sh4-out", indexed_source.name, indexed_target.name),
             output=log)
         syms = run_edl(machine, compiler, service)
