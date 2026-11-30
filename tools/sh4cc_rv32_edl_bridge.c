@@ -9,6 +9,7 @@
  * closed if the SHL1 host does not expose a safely separated stack.
  */
 #include <errno.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -45,6 +46,47 @@ static unsigned heap_alloc_failure;
 static uintptr_t stack_floor;
 static uintptr_t stack_top;
 static uintptr_t stack_low_water;
+static int memory_stats_enabled;
+static uintptr_t last_image_end;
+static uintptr_t last_arena_end;
+
+static void memory_report_number(const char *name, uint32_t value)
+{
+    char text[96];
+    size_t n = 0;
+    const char *prefix = "sh4cc-memory: ";
+    while (*prefix && n < sizeof(text) - 1)
+        text[n++] = *prefix++;
+    while (*name && n < sizeof(text) - 12)
+        text[n++] = *name++;
+    text[n++] = '=';
+    char digits[12];
+    unsigned count = 0;
+    do {
+        digits[count++] = (char) ('0' + value % 10u);
+        value /= 10u;
+    } while (value && count < sizeof(digits));
+    while (count)
+        text[n++] = digits[--count];
+    text[n++] = '\n';
+    typedef int (*writer_t)(const void *, unsigned);
+    (void) API_FN(29, writer_t)(text, (unsigned) n);
+}
+
+static void memory_report(void)
+{
+    if (!memory_stats_enabled || !shl)
+        return;
+    memory_report_number("heap_peak_bytes", heap_peak);
+    memory_report_number("heap_alloc_failures", heap_alloc_failure);
+    memory_report_number("stack_used_sampled_bytes",
+                         (uint32_t) (stack_top - stack_low_water));
+    memory_report_number("loaded_image_bytes",
+                         (uint32_t) (last_image_end -
+                                     (uintptr_t) shl[17]));
+    memory_report_number("image_headroom_bytes",
+                         (uint32_t) (last_arena_end - last_image_end));
+}
 typedef struct HeapBlock {
     unsigned size, free;
     struct HeapBlock *next;
@@ -385,14 +427,18 @@ int edl_main(const uint32_t *api)
     stack_floor = stack_start;
     stack_top = stack_end;
     stack_low_water = stack_end;
+    last_arena_end = arena_end;
+    last_image_end = (uintptr_t) _end;
     if (!stack_guard_ok())
         return 3;
-    if (__builtin_setjmp(sh4cc_jump))
+    if (__builtin_setjmp(sh4cc_jump)) {
+        memory_report();
         return sh4cc_exit_code;
+    }
     /* Real SHL1 argv: argv[0] is Toybox, argv[1] this command. */
     int n = (int) api[26];
     char **source_argv = (char **) (uintptr_t) api[27];
-    if (n < 4 || n > 6 || !source_argv)
+    if (n < 4 || n > 7 || !source_argv)
         return 2;
     int flag = 0, sh4_output = 0, from = 2;
     for (; from < n - 2; from++) {
@@ -400,6 +446,8 @@ int edl_main(const uint32_t *api)
             flag = 1;
         else if (!strcmp(source_argv[from], "--sh4-out"))
             sh4_output = 1;
+        else if (!strcmp(source_argv[from], "--memory-stats"))
+            memory_stats_enabled = 1;
         else
             return 2;
     }
@@ -422,7 +470,9 @@ int edl_main(const uint32_t *api)
     a[k++] = source_argv[from + 1];
     a[k++] = source_argv[from];
     a[k] = 0;
-    return shecc_rv32_main(k, a);
+    int result = shecc_rv32_main(k, a);
+    memory_report();
+    return result;
 }
 int _chmod(const char *path, mode_t mode)
 {
