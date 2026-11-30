@@ -605,7 +605,8 @@ def main():
                         "initialized_global_pointer", "global_array_pointer",
                         "factorial_recursion", "string_literal",
                         "const_byte_table", "const_struct_table",
-                        "global_string_pointer"):
+                        "global_string_pointer", "literal_pool_reuse",
+                        "literal_pool_span", "literal_pool_cross_blocks"):
                     relocated_program = Shifted()
                     rel_services = EDLServices(
                         relocated_program, directory, image,
