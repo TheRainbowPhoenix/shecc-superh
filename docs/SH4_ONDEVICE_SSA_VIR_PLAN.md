@@ -1,8 +1,9 @@
 # Engineering plan: full shecc SSA/VIR optimizer **inside** sh4cc.edl
 
-Status: **experimental full-shecc/VIR execution in RuK demonstrated**, but the
-EDL remains fixed-address and not hardware-ready; advanced C coverage is
-still provided by the separate SON5H-derived resident compiler.
+Status: **a unified, relocatable full-shecc SSA/VIR EDL runs both RV32 and
+SH4 backends under RuK**, with bounded memory and O0/O2 execution tests.
+Real hardware/firmware compatibility and full advanced-C coverage are
+**not yet verified**; the SON5H-derived compiler remains a fallback.
 See [the measured resident-VIR prototype](SH4_RESIDENT_SHECC_VIR_PROTOTYPE.md).
 Branch: `sh4cc`.
 Target: SH73050 / SH4AL-DSP, 32-bit big-endian, integer/no FPU.
@@ -15,10 +16,10 @@ SON5H/advanced-sh4cc/GCC differential RuK benchmark.
 | Component | Currently runs on SH4 device? | Reality |
 |---|---|---|
 | `src/codegen/sh4/son5h_core.c` | **Yes**, GCC-built into `sh4cc.edl` | Typed AST, use-count-based greedy hot-local register allocation, branch relaxation, strength reduction (-O0/O1/O2) |
-| `src/optimizer/ir.c` (shecc VIR) | **Yes, experimental RuK EDL** | Entire original shecc built by SH4 GCC; SCCP/GVN/LICM/DCE execute for small C in a fixed-arena developer EDL |
+| `src/optimizer/ir.c` (shecc VIR) | **Yes, relocatable RuK EDL** | Entire original shecc built by SH4 GCC; SCCP/GVN/LICM/DCE execute on SH4 at two tested loader bases |
 | `src/optimizer/builder.c` | **Yes, experimental RuK EDL** | SSA creation/verification and pass orchestration execute inside the SH4 CPU; not yet exposed by normal sh4cc.edl |
 | `src/optimizer/lower.c` | **Yes for resident RV32, not for SH4 lowering** | Generic machine lowering is linked and used for RISC-V; SH4 still uses direct banked-frame lowering |
-| `src/codegen/sh4/vir.c` | **Yes, experimental RuK EDL** | SH4 codegen of optimized VIR proved O0/O2 on resident CPU; uses R8-R12 frame banks but incomplete function/array/ABI support |
+| `src/codegen/sh4/vir.c` | **Yes, relocatable RuK EDL** | Correct O0/O2 direct recursive calls, globals and startup initializers, aligned local/global arrays, typed pointers and frame-bank spill acceleration; full ABI remains unfinished |
 | `src/frontend/*`, `src/globals.c`, `src/main.c` | **Yes, experimental RuK EDL** | Full unmodified original frontend/compiler source cross-built to SH4; real RV32 output byte-for-byte matches x64-host build |
 | `src/codegen/sh4/advanced_pack.c` | **Yes** | Toybox ELF/EDL and experimental freestanding HH3/NTOS images |
 
@@ -47,16 +48,19 @@ Toybox read(source.c) -> shared source manager / include resolver
 
 The key architectural discovery is that **the full original shecc
 frontend and SSA/VIR optimizers already compile to SH4 and execute in RuK**.
-Its fixed-address experimental image links at ~914 KiB, very close to
-the 960-KiB arena. Building a duplicate SON5H-AST-to-VIR bridge is no
+Its 920,408-byte runtime image **relocates correctly to two RuK arena
+bases**, with 62,632 bytes remaining in the 960-KiB image arena and a
+separate host-provided stack. Building a duplicate SON5H-AST-to-VIR bridge is no
 longer the preferred path: improve the existing shecc frontend's C coverage,
 then connect its VIR to a complete SH4 register allocator.
 
 The current working SON5H-based `sh4cc.edl` stays the compatibility baseline.
 Eventually add an explicit `--engine=legacy|vir` selector and promote VIR
 only after coverage, speed and device memory are independently verified.
-The currently tested full shecc EDL is a separate *fixed-arena RuK-only*
-artifact and is **not** ready for installation on physical EX-word hardware.
+The current `sh4cc-full-vir.edl` is a **single relocated development applet**
+with both RV32 and SH4 backends. It is still **not approved for deployment on
+physical EX-word hardware** without checking real firmware relocation,
+stack mapping, file writes and ABI rules.
 
 ### Milestone 0: freeze the benchmarks and observational semantics
 
@@ -91,9 +95,12 @@ changes to code size or steps never excuse incorrect results.
    optimizer scratch bytes, peak heap, stack, total resident image size and
    compilation RuK steps. Include a deterministic OOM diagnostic.
 
-**Resource gate:** `EDL code + .data + .bss + heap + stack <= 0xF0000`;
-set a conservative measured operating target below 850 KiB initially.
-Do not infer SH4 memory use from the x64 executable's file size.
+**Resource gate:** code, initialized data and bounded heap/BSS currently
+occupy 920,408/983,040 EDL arena bytes (heap buffer is already in BSS;
+do **not** double count it). The native stack must be separately advertised
+by SHL1. A 4-KiB stack is rejected before compilation, and peak heap and
+sampled stack use are reported. The high static footprint remains a serious
+target for shrinking; keep at least 32 KiB reserved image headroom.
 
 ### Milestone 2: expand the original shecc frontend's native C coverage
 
@@ -125,9 +132,12 @@ verified optimized VIR, with bounded memory.
 Current `src/codegen/sh4/vir.c` is useful as a correctness baseline, but
 its stack-resident SSA strategy costs too many loads/stores.
 
-1. Add missing address/aggregate/call/global load-store lowering, SH4 byte
-   and halfword operations, sign/zero extension, signed/unsigned comparisons,
-   shifts, division/modulo and ABI-safe PR/MACH/MACL usage.
+1. **Now implemented in the tested small-C subset:** 8/16/32-bit
+   loads/stores, sized stack arrays, direct calls with up to 4 scalar args,
+   PR preservation, recursive calls, writable global arrays, initialized
+   globals/startup and PC-relative global pointers. Still missing are
+   indirect/external calls, more than 4 arguments, general structs,
+   string/RODATA layout, variadics and complete target ABI profiling.
 2. Legalize 16-bit SH4 encodings, explicit T-bit dependencies, PC-relative
    literal pools, delay-slot safety, branch relaxation and far call stubs.
 3. Reuse or adapt `src/optimizer/lower.c` liveness, interval construction
@@ -165,10 +175,12 @@ and main-entry RuK steps versus the old spill backend.
   statistics, testing optimization levels separately. One-file and
   include-driven/multi-file examples require distinct linkability tests.
 
-**Exit:** production-relocatable GCC-built `sh4cc.edl --engine=vir -O2`
-compiles all nine advanced examples in RuK with full `observed[16]`
-checks, realistic memory guards, and a valid Toybox loader ABI. Today only
-the small-source fixed-arena proof has passed.
+**Exit:** device-validated GCC-built `sh4cc.edl --engine=vir -O2`
+compiles all nine SON5H advanced examples in RuK with complete
+`observed[16]` values, proven hardware loader/ABI and a controlled
+allocator. Today, a separate **relocatable unified RuK EDL** passes 19
+small-to-medium C sources at both O0/O2, plus independent RV32 output
+and memory checks; the nine SON5H advanced cases remain an open gate.
 
 ### Milestone 5: real Toybox sources and additional C compatibility
 
