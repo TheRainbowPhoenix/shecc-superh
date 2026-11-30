@@ -549,6 +549,42 @@ int main(void)
     return probe(a,b) + probe(b,a);
 }
 """, 40),
+    "delay_call_arguments": ("""int combine(int a, int b, int c, int d)
+{
+    return a + 2*b + 3*c + 4*d;
+}
+int main(void)
+{
+    volatile int seed = 3;
+    return combine(seed, seed+1, seed+2, seed+3);
+}
+""", 50),
+    "delay_branch_phi": ("""int main(void)
+{
+    volatile int n = 6;
+    int a = 1, b = 2;
+    for (int i = 0; i < n; i++) {
+        int old = a;
+        a = b + i;
+        b = old;
+    }
+    return 10*a + b;
+}
+""", 108),
+    "delay_conditional_live": ("""int probe(int x, int y)
+{
+    int flag = x < y;
+    volatile int saved = flag;
+    int next = x + y;
+    if (flag) return next + saved;
+    return next - saved;
+}
+int main(void)
+{
+    volatile int a = 3, b = 6;
+    return probe(a,b) + probe(b,a);
+}
+""", 19),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;

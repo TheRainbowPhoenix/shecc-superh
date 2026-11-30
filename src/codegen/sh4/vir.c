@@ -984,6 +984,32 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
     sh4_vir_store_value(s, v->id);
 }
 
+/* Move only the last instruction of a known straight-line emission.
+ * The branch reads neither its GPR inputs nor outputs. PC-relative
+ * loads, T writers, PR/SP operations and arbitrary memory are excluded.
+ * A private frame store is safe only on the already-selected phi edge.
+ * Replacing the candidate in place leaves all earlier labels/fixups
+ * intact; the caller must not provide a candidate across a pool guard.
+ */
+static uint16_t sh4_vir_take_slot(sh4_vir_state_t *s, int floor,
+                                 bool frame_store)
+{
+    sh4cc_compiler *c = &s->code;
+    if (c->error || c->length <= floor)
+        return sh4_nop();
+    uint16_t w = c->words[c->length - 1];
+    bool move = (w & 0xf00fu) == 0x6003u &&
+                ((w >> 8) & 15u) < 15u && ((w >> 4) & 15u) < 15u;
+    bool immediate = (w & 0xf000u) == 0xe000u &&
+                     ((w >> 8) & 15u) < 15u;
+    bool spill = frame_store && ((w & 0xfff0u) == 0x1e00u ||
+                                w == sh4_movl_store(0, 2));
+    if (!move && !immediate && !spill)
+        return sh4_nop();
+    c->length--;
+    return w;
+}
+
 static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
 {
     sh4cc_compiler *c = &s->code;
@@ -1051,8 +1077,13 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
             sh4_vir_load(s, effect->args[i]);
             sc_emit(c, sh4_mov_rr(0, 4 + i));
         }
+        /* BSR writes PR, not the argument registers. The final argument
+         * move is independent of PR and visible to the callee on entry.
+         */
+        uint16_t slot = effect->arg_count ?
+                        sh4_vir_take_slot(s, c->length - 1, false) : sh4_nop();
         int site = sc_emit(c, 0xb000); /* bsr callee */
-        sc_emit(c, sh4_nop());         /* delay slot */
+        sc_emit(c, slot);
         s->callfix[s->call_count].site = site;
         s->callfix[s->call_count++].callee = effect->callee;
         if (effect->result)
@@ -1096,7 +1127,8 @@ static void sh4_vir_edge_copies(sh4_vir_state_t *s, const vir_edge_t *edge)
         sc_fail(&s->code, "missing VIR phi arguments");
 }
 
-static void sh4_vir_jump(sh4_vir_state_t *s, const vir_edge_t *edge)
+static void sh4_vir_jump(sh4_vir_state_t *s, const vir_edge_t *edge,
+                         int floor)
 {
     int site;
 
@@ -1104,8 +1136,12 @@ static void sh4_vir_jump(sh4_vir_state_t *s, const vir_edge_t *edge)
         sc_fail(&s->code, "missing VIR jump target");
         return;
     }
+    int edge_start = s->code.length;
     sh4_vir_edge_copies(s, edge);
-    site = sc_bra(&s->code, -1);
+    uint16_t slot = sh4_vir_take_slot(s, edge->arg_count ? edge_start : floor,
+                                     edge->arg_count != 0);
+    site = sc_emit(&s->code, 0xa000); /* bra target */
+    sc_emit(&s->code, slot);
     sh4_vir_add_fixup(s, site, edge->to->id);
 }
 
@@ -1126,16 +1162,26 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
     s->block_words[block->id] = c->length;
     s->pending_t_block = -1;
     sh4_vir_prepare_t(s, block);
+    int slot_floor = c->length, slot_end = c->length;
 
     /* VIR values and side-effect records share order within one block. */
     while (v || e) {
         sh4_vir_pool_boundary(s, true);
+        int start = c->length;
+        bool straight;
         if (v && (!e || v->order <= e->order)) {
+            straight = sh4_vir_preserves_t(v) || sh4_vir_is_compare(v);
             sh4_vir_value(s, v);
             v = v->next;
         } else {
+            straight = vir_effect_is_load(e->kind) ||
+                       vir_effect_is_store(e->kind);
             sh4_vir_effect(s, e);
             e = e->next;
+        }
+        if (c->length != start) {
+            slot_floor = straight ? start : c->length;
+            slot_end = c->length;
         }
         if (c->error)
             return;
@@ -1151,6 +1197,8 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
         if (edge->arg_count)
             sh4_vir_flush_pool(s, true);
 
+    if (c->length != slot_end)
+        slot_floor = c->length;
     switch (block->terminator) {
     case VIR_TERM_RETURN:
         if (block->return_value)
@@ -1160,7 +1208,7 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
         sh4_vir_epilogue(s);
         break;
     case VIR_TERM_JUMP:
-        sh4_vir_jump(s, block->outgoing);
+        sh4_vir_jump(s, block->outgoing, slot_floor);
         break;
     case VIR_TERM_BRANCH: {
         int false_here;
@@ -1178,6 +1226,7 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
                 sh4_vir_load(s, block->branch_condition);
             sc_emit(c, (uint16_t) (0x2008u | (reg << 8) | (reg << 4)));
             t_true = false;
+            slot_floor = c->length;
         }
         uint16_t true_op = t_true ? 0x8900u : 0x8b00u;
         uint16_t false_op = t_true ? 0x8b00u : 0x8900u;
@@ -1191,17 +1240,33 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
             int delta = target - c->length - 2;
             if (!edge->arg_count && target >= 0 && delta >= -128 &&
                 delta <= 127) {
-                int site = sc_emit(c, i ? false_op : true_op);
-                sh4_vir_patch8(c, site, i ? false_op : true_op, target);
-                sh4_vir_jump(s, edges[1 - i]);
+                uint16_t op = i ? false_op : true_op;
+                /* Moving a word back changes the branch PC by two.
+                 * At the upper displacement limit keep the plain form.
+                 */
+                uint16_t slot = delta < 127 ?
+                    sh4_vir_take_slot(s, slot_floor, false) : sh4_nop();
+                if (slot != sh4_nop())
+                    op = (uint16_t) (op + 0x0400u); /* BT/S or BF/S */
+                int site = sc_emit(c, op);
+                if (slot != sh4_nop())
+                    sc_emit(c, slot);
+                sh4_vir_patch8(c, site, op, target);
+                sh4_vir_jump(s, edges[1 - i], c->length);
                 return;
             }
         }
-        sc_emit(c, (uint16_t) (true_op | 1u));
+        uint16_t slot = sh4_vir_take_slot(s, slot_floor, false);
+        if (slot != sh4_nop()) {
+            sc_emit(c, (uint16_t) ((true_op + 0x0400u) | 2u));
+            sc_emit(c, slot);
+        } else {
+            sc_emit(c, (uint16_t) (true_op | 1u));
+        }
         false_here = sc_bra(c, -1);
-        sh4_vir_jump(s, block->true_edge);
+        sh4_vir_jump(s, block->true_edge, c->length);
         sc_patch(c, false_here, c->length);
-        sh4_vir_jump(s, block->false_edge);
+        sh4_vir_jump(s, block->false_edge, c->length);
         break;
     }
     default:
@@ -1649,8 +1714,8 @@ static int sh4_vir_compile(const vir_function_t *graph,
         sc_emit(&s->code, 0x4f22);             /* sts.l pr,@-r15 */
         init_call = sc_emit(&s->code, 0xb000); /* bsr init */
         sc_emit(&s->code, sh4_nop());          /* delay slot */
-        sc_emit(&s->code, 0x4f26);             /* lds.l @r15+,pr */
-        init_jump = sc_bra(&s->code, -1);      /* bra main, delay NOP */
+        init_jump = sc_emit(&s->code, 0xa000); /* bra main */
+        sc_emit(&s->code, 0x4f26);             /* restore PR in BRA slot */
     }
     for (int i = 0; i < s->function_count; i++) {
         for (const vir_block_t *b = s->functions[i].graph->blocks; b;
