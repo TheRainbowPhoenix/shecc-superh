@@ -86,6 +86,11 @@ def main():
     from ruk.jcore.edl_hle import EDLServices
     from run_edl import run
 
+    class Shifted(EXWord):
+        """The same compiler .edl must load at a second arena base."""
+        arena_start = 0x8c700000
+        arena_end = 0x8c7f0000
+
     class Writable(EDLServices):
         def invoke(self, name):
             if name != "file_write":
@@ -173,6 +178,36 @@ def main():
                 }
                 records.append(record)
                 print(json.dumps(record), flush=True)
+                if name == "arithmetic" and mode == "O2":
+                    # Relocation is a loader property: do not rebuild
+                    # the compiler or patch code differently for this test.
+                    moved_file = directory / "arithmetic-shifted.edl"
+                    shifted = Shifted()
+                    shifted_log = io.StringIO()
+                    moved_services = Writable(
+                        shifted, directory, compiler, script="shecc-rv",
+                        args=("--sh4-out", src.name, moved_file.name),
+                        output=shifted_log)
+                    moved_symbols = run_edl(
+                        shifted, compiler, moved_services)
+                    moved_rc, moved_steps, _ = run(
+                        shifted, moved_services, moved_symbols,
+                        max_steps=3200000)
+                    if moved_rc != 0 or not moved_file.is_file() or (
+                            moved_file.read_bytes() != oracle):
+                        raise AssertionError(
+                            "Same full shecc EDL failed to emit SH4 at "
+                            "relocated 0x8c700000: " +
+                            shifted_log.getvalue())
+                    records.append({
+                        "case": name, "optimization": mode,
+                        "status": "PASS-RELOCATED",
+                        "compiler_load_base": "0x8c700000",
+                        "compile_steps": moved_steps,
+                        "equal_to_host": True
+                    })
+                    print("PASS same VIR/SH4 compiler at second load base",
+                          flush=True)
         # Until complex arrays are supported at O2, an unsupported VIR
         # operation must return a visible nonzero status rather than spin in
         # newlib abort/_exit. If later implemented, the output must execute.
@@ -227,7 +262,7 @@ def main():
                 f"shecc SSA O2 did not improve {name}: {low} -> {high}")
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(records, indent=2) + "\n")
-    assert len(records) == len(CASES)*2
+    assert len(records) == len(CASES)*2 + 1
     print(f"PASS {len(records)} fully resident shecc VIR-to-SH4 codegen, "
           "ELF parity and execution tests", flush=True)
 
