@@ -75,6 +75,11 @@
       "name": "shift_compare",
       "expected": 45,
       "tier": "advanced"
+    },
+    {
+      "name": "ssa_live_range_stress",
+      "expected": 205,
+      "tier": "advanced"
     }
   ]
 }
