@@ -44,6 +44,11 @@ def main():
         arena_start = 0x8c700000
         arena_end = 0x8c7f0000
 
+    class TinyStack(EXWord):
+        """A 4 KiB stack must fail before compiling, not corrupt memory."""
+        stack_start = 0x8c8f8000
+        stack_end = 0x8c8f9000
+
     class Writable(EDLServices):
         """Only the missing Toybox file_write HLE service, sandboxed."""
         def invoke(self, name):
@@ -126,7 +131,7 @@ def main():
                     relocated_output = io.StringIO()
                     alt = Writable(relocated, directory, compiler,
                                    script="shecc-rv",
-                                   args=(src.name, moved_file.name),
+                                   args=("--memory-stats", src.name, moved_file.name),
                                    output=relocated_output)
                     alt_symbols = run_edl(relocated, compiler, alt)
                     alt_rc, alt_steps, _ = run(
@@ -136,6 +141,15 @@ def main():
                         raise AssertionError(
                             "Same compiler EDL failed at 0x8c700000: " +
                             relocated_output.getvalue())
+                    stat_log = relocated_output.getvalue()
+                    for field in ("heap_peak_bytes",
+                                  "stack_used_sampled_bytes",
+                                  "loaded_image_bytes",
+                                  "image_headroom_bytes"):
+                        if field not in stat_log:
+                            raise AssertionError(
+                                "Native SH4 EDL omitted memory telemetry: " +
+                                stat_log)
                     results.append({
                         "case": name, "optimizer": mode,
                         "status": "PASS-RELOCATED",
@@ -146,9 +160,35 @@ def main():
                     })
                     print("PASS relocatable same RV32 compiler EDL "
                           "at default and 0x8c700000", flush=True)
+    # Loader ABI advertises a separate stack; undersized stacks must
+    # return EDL error 3 before the compiler starts or writes output.
+    with tempfile.TemporaryDirectory(prefix="shecc-small-stack-") as tmp:
+        root = Path(tmp)
+        path = root / "tiny.c"
+        path.write_text("int main(void){return 1;}\n")
+        output_path = root / "unexpected.elf"
+        small = TinyStack()
+        log = io.StringIO()
+        tiny_service = Writable(small, root, compiler,
+                                script="shecc-rv",
+                                args=(path.name, output_path.name),
+                                output=log)
+        syms = run_edl(small, compiler, tiny_service)
+        status, steps, _ = run(
+            small, tiny_service, syms, max_steps=20000)
+        if status != 3 or output_path.exists():
+            raise AssertionError(
+                f"Undersized stack was not rejected safely: {status}")
+        results.append({
+            "case": "undersized_host_stack",
+            "status": "PASS-REJECTED",
+            "exit_code": status,
+            "compiler_steps": steps,
+        })
+        print("PASS 4 KiB Toybox stack fails closed", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(results, indent=2) + "\n")
-    if len(results) != len(CASES)*len(MODES)+1:
+    if len(results) != len(CASES)*len(MODES)+2:
         raise AssertionError("Missing mode or relocated-base test")
     print("PASS full original shecc VIR+RV32 pipeline on native SH4 RuK",
           len(results), "byte-identical ELF output checks", flush=True)
