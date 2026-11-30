@@ -19,6 +19,13 @@
 #define SH4_VIR_MAX_CALLS 64
 #define SH4_VIR_MAX_GLOBAL_FIXUPS 128
 #define SH4_VIR_MAX_GLOBAL_BYTES 4096
+#define SH4_POOL_VALUES 24
+#define SH4_POOL_USES 96
+/* MOV.L reaches 510 words past its aligned PC base. Reserve room for
+ * the pool and the largest indivisible emitter operation (four argument
+ * loads plus a result store, even with a 4096-byte frame).
+ */
+#define SH4_POOL_SOFT_WORDS 240
 
 typedef struct {
     int site;
@@ -65,6 +72,11 @@ typedef struct {
     int call_count;
     sh4_vir_globalfix_t globalfix[SH4_VIR_MAX_GLOBAL_FIXUPS];
     int global_count;
+    uint32_t pool_values[SH4_POOL_VALUES];
+    int pool_sites[SH4_POOL_USES];
+    unsigned char pool_indices[SH4_POOL_USES];
+    int pool_value_count;
+    int pool_use_count;
 } sh4_vir_state_t;
 
 static sh4_vir_state_t sh4_vir_state;
@@ -159,12 +171,51 @@ static bool sh4_vir_inline_constant(const vir_value_t *v)
     return value <= 127u || value >= 0xffffff80u;
 }
 
-/* A short PC-relative literal island is faster and smaller than the nine
- * shift/OR instructions needed to synthesize a 32-bit SH4 immediate. The
- * unconditional BRA skips over the aligned literal data, so no branch or
- * fall-through path ever decodes that data as instructions. The MOV.L
- * displacement is computed locally and stays valid if the whole EDL moves.
+/* Share a forward, aligned pool across values and basic blocks. At a
+ * fall-through boundary BRA/NOP skips the data; after a terminating
+ * transfer no guard is necessary. Neither form changes T or registers.
  */
+static void sh4_vir_flush_pool(sh4_vir_state_t *s, bool fallthrough)
+{
+    sh4cc_compiler *c = &s->code;
+    if (!s->pool_use_count || c->error)
+        return;
+    int skip = fallthrough ? sc_bra(c, -1) : -1;
+    if (c->length & 1)
+        sc_emit(c, sh4_nop());
+    int pool = c->length;
+    for (int i = 0; i < s->pool_value_count; i++) {
+        uint32_t value = s->pool_values[i];
+        sc_emit(c, (uint16_t) (value >> 16));
+        sc_emit(c, (uint16_t) value);
+    }
+    for (int i = 0; i < s->pool_use_count && !c->error; i++) {
+        int site = s->pool_sites[i];
+        int target = (pool + 2 * s->pool_indices[i]) * 2;
+        int base = (site * 2 + 4) & -4;
+        int delta = target - base;
+        if (site < 0 || site >= pool || delta < 0 || delta > 1020 ||
+            (delta & 3)) {
+            sc_fail(c, "SH4 shared literal pool outside MOV.L PC reach");
+            break;
+        }
+        c->words[site] = (uint16_t) (0xd000u | (delta >> 2));
+    }
+    if (fallthrough && !c->error)
+        sc_patch(c, skip, c->length);
+    s->pool_use_count = 0;
+    s->pool_value_count = 0;
+}
+
+static void sh4_vir_pool_boundary(sh4_vir_state_t *s, bool fallthrough)
+{
+    if (s->pool_use_count &&
+        (s->code.length - s->pool_sites[0] >= SH4_POOL_SOFT_WORDS ||
+         s->pool_value_count >= SH4_POOL_VALUES - 2 ||
+         s->pool_use_count >= SH4_POOL_USES - 2))
+        sh4_vir_flush_pool(s, fallthrough);
+}
+
 static void sh4_vir_const(sh4_vir_state_t *s, uint32_t value)
 {
     sh4cc_compiler *c = &s->code;
@@ -172,20 +223,25 @@ static void sh4_vir_const(sh4_vir_state_t *s, uint32_t value)
         sc_const(c, value);
         return;
     }
+    /* Every value/effect begins at a checked boundary. The largest
+     * multi-literal operation is reciprocal division (two references).
+     */
+    if (s->pool_value_count >= SH4_POOL_VALUES ||
+        s->pool_use_count >= SH4_POOL_USES) {
+        sc_fail(c, "SH4 literal pool capacity exceeded");
+        return;
+    }
+    int index;
+    for (index = 0; index < s->pool_value_count; index++)
+        if (s->pool_values[index] == value)
+            break;
+    if (index == s->pool_value_count)
+        s->pool_values[s->pool_value_count++] = value;
     int site = sc_emit(c, 0xd000); /* mov.l @(disp8,PC),r0 */
-    int skip = sc_bra(c, -1);      /* BRA plus safe NOP delay slot */
-    if (c->length & 1)
-        sc_emit(c, sh4_nop()); /* literal must be 4-byte aligned */
-    int literal = c->length;
-    sc_emit(c, (uint16_t) (value >> 16));
-    sc_emit(c, (uint16_t) value);
-    int base = (site * 2 + 4) & -4;
-    int displacement = (literal * 2 - base) / 4;
-    if (site < 0 || displacement < 0 || displacement > 255)
-        sc_fail(c, "SH4 literal island outside MOV.L PC reach");
-    else
-        c->words[site] = (uint16_t) (0xd000u | displacement);
-    sc_patch(c, skip, c->length);
+    if (site < 0)
+        return;
+    s->pool_sites[s->pool_use_count] = site;
+    s->pool_indices[s->pool_use_count++] = (unsigned char) index;
 }
 
 static void sh4_vir_load(sh4_vir_state_t *s, const vir_value_t *value)
@@ -914,11 +970,16 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
         sc_fail(c, "VIR block id outside SH4 range");
         return;
     }
+    /* Every preceding block terminates with an explicit transfer. The
+     * first block has no pending literals from another function.
+     */
+    sh4_vir_pool_boundary(s, false);
     s->block_words[block->id] = c->length;
     s->pending_t_block = -1;
 
     /* VIR values and side-effect records share order within one block. */
     while (v || e) {
+        sh4_vir_pool_boundary(s, true);
         if (v && (!e || v->order <= e->order)) {
             sh4_vir_value(s, v);
             v = v->next;
@@ -929,6 +990,16 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
         if (c->error)
             return;
     }
+
+    /* Edge copies can be much longer than one SSA operation. Drain
+     * before them, and before any terminator near the range limit.
+     * This guard preserves a fused compare's pending T bit.
+     */
+    sh4_vir_pool_boundary(s, true);
+    for (const vir_edge_t *edge = block->outgoing; edge;
+         edge = edge->next_outgoing)
+        if (edge->arg_count)
+            sh4_vir_flush_pool(s, true);
 
     switch (block->terminator) {
     case VIR_TERM_RETURN:
@@ -1217,6 +1288,10 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
             break;
     }
 
+    /* The last block also terminates explicitly. Flush before the next
+     * function's entry is assigned, so data can never be executed.
+     */
+    sh4_vir_flush_pool(s, false);
     for (int i = 0; i < s->fixup_count && !s->code.error; i++) {
         sh4_vir_fixup_t *fix = &s->fixups[i];
 

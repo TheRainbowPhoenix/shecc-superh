@@ -80,6 +80,18 @@
       "name": "ssa_live_range_stress",
       "expected": 205,
       "tier": "advanced"
+    },
+    {
+      "name": "literal_pool_reuse",
+      "expected": 42,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "literal_pool_span",
+      "expected": 122,
+      "tier": "advanced",
+      "require_vir": true
     }
   ]
 }

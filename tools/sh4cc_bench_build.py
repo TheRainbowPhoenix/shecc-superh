@@ -57,7 +57,9 @@ def main():
             item["methods"][method] = {
                 "status": "compiled" if success else "unsupported",
                 "diagnostic": message[-900:] if not success else ""}
-            if case["tier"] == "core" and not success:
+            required = (case["tier"] == "core" or
+                        (case.get("require_vir", False) and method != "bootstrap"))
+            if required and not success:
                 failures.append(f"{name}/{method}: {message}")
             print(f"{name:14s} {method:10s} "
                   f"{'compiled' if success else 'unsupported'}")

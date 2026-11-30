@@ -437,6 +437,50 @@ int main(void)
     return sum + base;
 }
 """, 130),
+    "literal_pool_reuse": ("""int main(void)
+{
+    volatile unsigned int a = 100;
+    volatile unsigned int b = 200;
+    return a / 7u + b / 7u;
+}
+""", 42),
+    "literal_pool_span": ("""int main(void)
+{
+    volatile unsigned int seed = 0x12345678u;
+    unsigned int x = seed;
+    x = (x ^ 0x81234567u) + 0x10203040u;
+    x = (x ^ 0x82244668u) + 0x10213243u;
+    x = (x ^ 0x83254769u) + 0x10223446u;
+    x = (x ^ 0x8426486au) + 0x10233649u;
+    x = (x ^ 0x8527496bu) + 0x1024384cu;
+    x = (x ^ 0x86284a6cu) + 0x10253a4fu;
+    x = (x ^ 0x87294b6du) + 0x10263c52u;
+    x = (x ^ 0x882a4c6eu) + 0x10273e55u;
+    x = (x ^ 0x892b4d6fu) + 0x10284058u;
+    x = (x ^ 0x8a2c4e70u) + 0x1029425bu;
+    x = (x ^ 0x8b2d4f71u) + 0x102a445eu;
+    x = (x ^ 0x8c2e5072u) + 0x102b4661u;
+    x = (x ^ 0x8d2f5173u) + 0x102c4864u;
+    x = (x ^ 0x8e305274u) + 0x102d4a67u;
+    x = (x ^ 0x8f315375u) + 0x102e4c6au;
+    x = (x ^ 0x90325476u) + 0x102f4e6du;
+    x = (x ^ 0x91335577u) + 0x10305070u;
+    x = (x ^ 0x92345678u) + 0x10315273u;
+    return x & 255u;
+}
+""", 122),
+    "literal_pool_cross_blocks": ("""int main(void)
+{
+    volatile unsigned int seed = 100;
+    volatile int choose = 1;
+    unsigned int x;
+    if (choose)
+        x = seed / 7u;
+    else
+        x = (seed + 1u) / 7u;
+    return x + (seed + 100u) / 7u;
+}
+""", 42),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
@@ -531,6 +575,22 @@ def main():
                         f"{name}/{mode}: SuperH EDL differs from host "
                         f"shecc VIR output: {len(actual)} != {len(oracle)}")
                 EDLImage(actual)
+                if name == "literal_pool_reuse":
+                    # The reciprocal 0x24924924 must be shared by both
+                    # MOV.L PC-relative instructions, not two islands.
+                    text_at = int.from_bytes(actual[56:60], "big")
+                    text_len = int.from_bytes(actual[68:72], "big")
+                    text = actual[text_at:text_at + text_len - 4]
+                    targets = []
+                    for off in range(0, len(text) - 1, 2):
+                        word = int.from_bytes(text[off:off + 2], "big")
+                        if word & 0xff00 != 0xd000:
+                            continue
+                        target = ((off + 4) & ~3) + 4 * (word & 255)
+                        if text[target:target + 4] == bytes.fromhex("24924924"):
+                            targets.append(target)
+                    assert len(targets) >= 2 and len(set(targets)) == 1, (
+                        name, mode, targets)
                 runner = EXWord()
                 run_services = EDLServices(
                     runner, directory, image, output=io.StringIO())
@@ -545,7 +605,8 @@ def main():
                         "initialized_global_pointer", "global_array_pointer",
                         "factorial_recursion", "string_literal",
                         "const_byte_table", "const_struct_table",
-                        "global_string_pointer"):
+                        "global_string_pointer", "literal_pool_reuse",
+                        "literal_pool_span", "literal_pool_cross_blocks"):
                     relocated_program = Shifted()
                     rel_services = EDLServices(
                         relocated_program, directory, image,
