@@ -1619,10 +1619,14 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
 #define SH4_LIVE_WORDS ((SH4_VIR_MAX_VALUES + 31) / 32)
 typedef struct {
     const vir_value_t *values[SH4_VIR_MAX_VALUES];
-    uint32_t in[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
-    uint32_t out[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
+    union {
+        struct {
+            uint32_t in[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
+            uint32_t out[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
+        } flow;
+        uint32_t affinity[SH4_VIR_MAX_VALUES][SH4_LIVE_WORDS];
+    } work;
     uint32_t conflicts[SH4_VIR_MAX_VALUES][SH4_LIVE_WORDS];
-    uint32_t affinity[SH4_VIR_MAX_VALUES][SH4_LIVE_WORDS];
     unsigned char has_affinity[SH4_VIR_MAX_VALUES];
     int color[SH4_VIR_MAX_VALUES];
 } sh4_vir_liveness_t;
@@ -1673,8 +1677,8 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             continue;
         for (const vir_use_t *use = v->uses; use; use = use->next) {
             const vir_block_t *b = vir_use_block(use);
-            if (b && b != v->block && !sh4_live_test(l->in[b->id], id)) {
-                sh4_live_set(l->in[b->id], id);
+            if (b && b != v->block && !sh4_live_test(l->work.flow.in[b->id], id)) {
+                sh4_live_set(l->work.flow.in[b->id], id);
                 queue[tail++] = b;
             }
         }
@@ -1682,9 +1686,9 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             const vir_block_t *b = queue[head++];
             for (const vir_edge_t *e = b->incoming; e; e = e->next_incoming) {
                 const vir_block_t *pred = e->from;
-                sh4_live_set(l->out[pred->id], id);
-                if (pred != v->block && !sh4_live_test(l->in[pred->id], id)) {
-                    sh4_live_set(l->in[pred->id], id);
+                sh4_live_set(l->work.flow.out[pred->id], id);
+                if (pred != v->block && !sh4_live_test(l->work.flow.in[pred->id], id)) {
+                    sh4_live_set(l->work.flow.in[pred->id], id);
                     queue[tail++] = pred;
                 }
             }
@@ -1702,12 +1706,12 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             if (v->block == b)
                 begin = v->is_block_param ? -1 :
                         v->def_effect ? v->def_effect->order : v->order;
-            else if (sh4_live_test(l->in[b->id], id))
+            else if (sh4_live_test(l->work.flow.in[b->id], id))
                 begin = -1;
             else
                 continue;
             int end = begin;
-            if (sh4_live_test(l->out[b->id], id) ||
+            if (sh4_live_test(l->work.flow.out[b->id], id) ||
                 (s->switch_kind[b->id] == 1 &&
                  s->switch_selector[b->id] == id))
                 end = b->next_order;
@@ -1726,6 +1730,10 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
         }
     }
 
+    /* Flow bitsets are dead after interference construction. Reuse
+     * their storage for affinity to stay inside the resident EDL arena.
+     */
+    memset(l->work.affinity, 0, sizeof(l->work.affinity));
     /* Phi arguments and parameters want the same color. Interference
      * remains authoritative: never merge two simultaneously live values.
      */
@@ -1735,8 +1743,8 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             for (int i = 0; i < e->arg_count && p; i++, p = p->param_next) {
                 int a = e->args[i]->id, d = p->id;
                 if (a != d && l->values[a] && l->values[d]) {
-                    sh4_live_set(l->affinity[a], d);
-                    sh4_live_set(l->affinity[d], a);
+                    sh4_live_set(l->work.affinity[a], d);
+                    sh4_live_set(l->work.affinity[d], a);
                     l->has_affinity[a] = l->has_affinity[d] = 1;
                 }
             }
@@ -1754,7 +1762,7 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             color++;
         for (int prev = 0; l->has_affinity[id] && prev < id; prev++)
             if (l->color[prev] >= 0 && l->color[prev] < 6 &&
-                sh4_live_test(l->affinity[id], prev) &&
+                sh4_live_test(l->work.affinity[id], prev) &&
                 !sh4_live_test(unavailable, l->color[prev])) {
                 color = l->color[prev];
                 break;
@@ -1775,7 +1783,7 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             int color = l->color[other];
             if (other == id || color < 0 || color >= 6)
                 continue;
-            if (sh4_live_test(l->affinity[id], other))
+            if (sh4_live_test(l->work.affinity[id], other))
                 score[color]++;
             if (other < id ? sh4_live_test(l->conflicts[id], other) :
                              sh4_live_test(l->conflicts[other], id))
