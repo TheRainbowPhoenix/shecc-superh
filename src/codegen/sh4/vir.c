@@ -385,6 +385,31 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
     return false;
 }
 
+/* Produce a position-independent address into the image's global/constant
+ * region. SH4 MOVA gives the 4-byte-aligned PC base; a relative displacement
+ * patched after code generation reaches both globals and read-only literals.
+ * No absolute pointer relocation is needed in the generated Toybox module.
+ */
+static void sh4_vir_image_address(sh4_vir_state_t *s, int byte_offset)
+{
+    sh4cc_compiler *c = &s->code;
+    if (byte_offset < 0 ||
+        s->global_count >= SH4_VIR_MAX_GLOBAL_FIXUPS) {
+        sc_fail(c, "SH4 image address fixup capacity exceeded");
+        return;
+    }
+    int site = sc_emit(c, 0xc700); /* mova @(0,PC),r0 */
+    sc_emit(c, sh4_mov_rr(0, 1));
+    sc_emit(c, sh4_mov_imm8(0, 0));
+    for (int i = 0; i < 4; i++) {
+        sc_emit(c, 0x4018); /* shll8 r0 */
+        sc_emit(c, 0xcb00); /* or #byte,r0; patch after all functions */
+    }
+    sc_emit(c, sh4_add_rr(1, 0));
+    s->globalfix[s->global_count].site = site;
+    s->globalfix[s->global_count++].byte_offset = byte_offset;
+}
+
 /* Materialize SSA integer values and spill at each definition. */
 static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
 {
@@ -419,22 +444,20 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
             return;
         }
 
-        /* MOVA computes a relocatable PC base using only local SH4 code.
-         * Materialize a link-time relative displacement, rather than an
-         * absolute pointer requiring a separate ELF relocation entry.
-         */
-        int site = sc_emit(c, 0xc700); /* mova @(0,PC),r0 */
-        sc_emit(c, sh4_mov_rr(0, 1));
-        sc_emit(c, sh4_mov_imm8(0, 0));
-        for (int i = 0; i < 4; i++) {
-            sc_emit(c, 0x4018); /* shll8 r0 */
-            sc_emit(c, 0xcb00); /* or #imm,r0 (patched later) */
-        }
-        sc_emit(c, sh4_add_rr(1, 0));
-        s->globalfix[s->global_count].site = site;
-        s->globalfix[s->global_count++].byte_offset = offset;
+        sh4_vir_image_address(s, offset);
         break;
     }
+    case VIR_OP_RODATA_ADDR:
+        /* VIR_RODATA_ADDR.constant is a byte offset into the original
+         * frontend-owned elf_rodata pool, not a pointer in the host.
+         */
+        if (v->constant >= c->rodata_bytes) {
+            sc_fail(c, "SH4 string/constant-table offset is out of range");
+            return;
+        }
+        sh4_vir_image_address(
+            s, (int)(c->global_bytes + (unsigned int)v->constant));
+        break;
     case VIR_OP_STACK_ADDR:
         if (!v->addr || v->addr->kind != VIR_ADDRESS_STACK ||
             v->addr->slot >= SH4_VIR_MAX_VALUES) {
@@ -893,6 +916,18 @@ static int sh4_vir_compile(const vir_function_t *graph,
         return -1;
     }
     memset(s, 0, sizeof(*s));
+    /* The source's decoded literals already live in elf_rodata. Preserve
+     * their exact bytes (including embedded NUL and wide-character units)
+     * in the generated EDL instead of leaving unresolved RO addresses.
+     */
+    if (elf_rodata && elf_rodata->size > 0) {
+        if (elf_rodata->size > SH4_VIR_MAX_GLOBAL_BYTES) {
+            *error = "SH4 read-only literal table exceeds image capacity";
+            return -1;
+        }
+        s->code.rodata = (const unsigned char *)elf_rodata->elements;
+        s->code.rodata_bytes = (unsigned int)elf_rodata->size;
+    }
     if (GLOBAL_FUNC && GLOBAL_FUNC->stack_size > 0) {
         if (GLOBAL_FUNC->stack_size > SH4_VIR_MAX_GLOBAL_BYTES) {
             *error = "SH4 global data exceeds output image capacity";
@@ -900,6 +935,11 @@ static int sh4_vir_compile(const vir_function_t *graph,
         }
         s->code.global_bytes =
             (unsigned int) ((GLOBAL_FUNC->stack_size + 3) & -4);
+    }
+    if (s->code.global_bytes + sc_align4(s->code.rodata_bytes) >
+        SH4_VIR_MAX_GLOBAL_BYTES) {
+        *error = "SH4 combined global/constant table exceeds image capacity";
+        return -1;
     }
     s->functions[0].name = "main";
     s->functions[0].graph = graph;
