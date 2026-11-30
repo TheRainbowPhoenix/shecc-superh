@@ -822,6 +822,53 @@ int main(void)
     return f(a,b);
 }
 """, 58),
+    "countdown_dt": ("""int count(unsigned int n)
+{
+    int sum = 0;
+    if (n == 0) return 0;
+    do {
+        sum += 3;
+        n -= 1;
+    } while (n != 0);
+    return sum;
+}
+int main(void)
+{
+    volatile unsigned int n = 9;
+    return count(n) + count(0);
+}
+""", 27),
+    "countdown_live_counter": ("""int count(int n)
+{
+    int sum = 0;
+    do {
+        sum += n;
+        n -= 1;
+    } while (n != 0);
+    return sum + n;
+}
+int main(void)
+{
+    volatile int n = 6;
+    return count(n);
+}
+""", 21),
+    "countdown_flag_barrier": ("""int tick(int n)
+{
+    int sum = 0;
+    do {
+        n -= 1;
+        volatile int x = n << 1;
+        sum += x;
+    } while (n != 0);
+    return sum;
+}
+int main(void)
+{
+    volatile int n = 5;
+    return tick(n);
+}
+""", 20),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
