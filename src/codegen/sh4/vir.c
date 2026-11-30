@@ -1004,7 +1004,18 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
                 sc_emit(c, (uint16_t) (0x0007u | (lhs << 8) | (rhs << 4)));
                 sc_emit(c, (uint16_t) (0x001au | (result << 8)));
             } else {
-                sh4_vir_load_to(s, v->op0, result);
+                /* Commutative forms can consume a dying RHS in place.
+                 * Never overwrite it with the left input first.
+                 */
+                const vir_value_t *left = v->op0, *right = v->op1;
+                if (result && result == rhs && result != lhs &&
+                    (v->opcode == VIR_OP_ADD || v->opcode == VIR_OP_BITAND ||
+                     v->opcode == VIR_OP_BITOR || v->opcode == VIR_OP_BITXOR)) {
+                    left = v->op1;
+                    right = v->op0;
+                    rhs = lhs;
+                }
+                sh4_vir_load_to(s, left, result);
                 uint16_t op;
                 if (v->opcode == VIR_OP_SHL || v->opcode == VIR_OP_ASHR ||
                     v->opcode == VIR_OP_LSHR) {
@@ -1048,7 +1059,7 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
                     }
                 } else {
                     if (!rhs) {
-                        sh4_vir_load_to(s, v->op1, 1);
+                        sh4_vir_load_to(s, right, 1);
                         rhs = 1;
                     }
                     switch (v->opcode) {
@@ -1811,6 +1822,41 @@ static void sh4_live_record(sh4_vir_liveness_t *l, const vir_value_t *v)
         l->values[v->id] = v;
 }
 
+/* The result can reuse a dying input only if the selected instruction
+ * consumes it before writing the result. Noncommutative two-address
+ * operations may reuse the left operand, never the shift count or RHS.
+ * Phi inputs, effects, and unrelated same-order values stay conservative.
+ */
+static bool sh4_vir_reuse_input(const vir_value_t *result,
+                                const vir_value_t *input)
+{
+    if (!result || !input || result->is_block_param || result->def_effect)
+        return false;
+    switch (result->opcode) {
+    case VIR_OP_ADD:
+    case VIR_OP_MUL:
+    case VIR_OP_BITAND:
+    case VIR_OP_BITOR:
+    case VIR_OP_BITXOR:
+        return result->op0 == input || result->op1 == input;
+    case VIR_OP_SUB:
+    case VIR_OP_PTRADD:
+    case VIR_OP_SHL:
+    case VIR_OP_ASHR:
+    case VIR_OP_LSHR:
+    case VIR_OP_NEG:
+    case VIR_OP_BITNOT:
+    case VIR_OP_SEXT:
+    case VIR_OP_ZEXT:
+    case VIR_OP_TRUNC:
+    case VIR_OP_PTRTOINT:
+    case VIR_OP_INTTOPTR:
+        return result->op0 == input;
+    default:
+        return false;
+    }
+}
+
 static int sh4_vir_allocate_values(sh4_vir_state_t *s,
                                   const vir_function_t *graph)
 {
@@ -1883,9 +1929,14 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
                     end = vir_use_order(u);
             for (int i = 0; i < count; i++)
                 if (begin <= last[i] && first[i] <= end) {
-                    /* Only the later ID needs the bit: greedy coloring is
-                     * in increasing SSA ID order, not execution order. */
-                    sh4_live_set(l->conflicts[id], ids[i]);
+                    const vir_value_t *other = l->values[ids[i]];
+                    bool reuse =
+                        (begin == last[i] && v->block == b &&
+                         sh4_vir_reuse_input(v, other)) ||
+                        (first[i] == end && other->block == b &&
+                         sh4_vir_reuse_input(other, v));
+                    if (!reuse)
+                        sh4_live_set(l->conflicts[id], ids[i]);
                 }
             ids[count] = id;
             first[count] = begin;
@@ -1912,6 +1963,21 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
                 }
             }
         }
+
+    for (int id = 0; id < s->value_count; id++) {
+        const vir_value_t *v = l->values[id];
+        if (!v || v->is_block_param || v->def_effect)
+            continue;
+        const vir_value_t *inputs[2] = {v->op0, v->op1};
+        for (int i = 0; i < 2; i++) {
+            const vir_value_t *a = inputs[i];
+            if (a && l->values[a->id] && sh4_vir_reuse_input(v, a)) {
+                sh4_live_set(l->work.affinity[id], a->id);
+                sh4_live_set(l->work.affinity[a->id], id);
+                l->has_affinity[id] = l->has_affinity[a->id] = 1;
+            }
+        }
+    }
 
     for (int id = 0; id < s->value_count; id++) {
         uint32_t unavailable[(SH4_VIR_MAX_VALUES + 10 + 31) / 32] = {0};

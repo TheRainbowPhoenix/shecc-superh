@@ -797,6 +797,31 @@ int main(void)
     return leaf(a,b,c,d);
 }
 """, 23),
+    "last_use_alu": ("""int f(int a, int b, int c)
+{
+    int x = a + b;
+    int y = c - x;
+    int z = (x ^ y) + y;
+    return (z << 2) - x;
+}
+int main(void)
+{
+    volatile int a = 5, b = 8, c = 20;
+    return f(a,b,c);
+}
+""", 55),
+    "last_use_live_inputs": ("""int f(int a, int b)
+{
+    int x = a - b;
+    int y = x << b;
+    return (a ^ y) + b + x;
+}
+int main(void)
+{
+    volatile int a = 11, b = 2;
+    return f(a,b);
+}
+""", 58),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
