@@ -200,6 +200,36 @@
       "expected": 23,
       "tier": "advanced",
       "require_vir": true
+    },
+    {
+      "name": "last_use_alu",
+      "expected": 55,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "last_use_live_inputs",
+      "expected": 58,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "countdown_dt",
+      "expected": 27,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "countdown_live_counter",
+      "expected": 21,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "countdown_flag_barrier",
+      "expected": 20,
+      "tier": "advanced",
+      "require_vir": true
     }
   ]
 }

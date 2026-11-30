@@ -15,6 +15,8 @@ from pathlib import Path
 
 BASE = 0x8c800000  # VMA for the linker, NOT the runtime load address
 ARENA = 0xF0000
+ARENA_PROFILES = {"compat": ARENA, "extended": 0x200000,
+                  "development": 0x400000}
 R_SH_DIR32 = 1
 R_SH_REL32 = 2
 SHT_REL = 9
@@ -39,7 +41,9 @@ def align(data):
     data.extend(bytes((-len(data)) % 4))
 
 
-def build(image, command="shecc-rv", min_headroom=32768):
+def build(image, command="shecc-rv", min_headroom=32768, arena=ARENA):
+    if arena not in ARENA_PROFILES.values() or min_headroom < 32768:
+        raise ValueError("Unsupported arena profile or headroom")
     raw = bytearray(image)
     if (raw[:7] != b"\x7fELF\x01\x02\x01" or
             unpack(raw, "HH", 16) != (2, 42)):
@@ -56,11 +60,11 @@ def build(image, command="shecc-rv", min_headroom=32768):
     loads = [p for p in segments if p[0] == 1 and p[5]]
     if not loads or min(p[2] for p in loads) != BASE:
         raise ValueError("ELF link base mismatch")
-    if any(p[4] > p[5] or p[2] < BASE or p[2]+p[5] > BASE+ARENA
+    if any(p[4] > p[5] or p[2] < BASE or p[2]+p[5] > BASE+arena
            for p in loads):
         raise ValueError("PT_LOAD exceeds EDL memory arena")
     high = max(p[2] + p[5] for p in loads)
-    headroom = BASE + ARENA - high
+    headroom = BASE + arena - high
     if headroom < min_headroom:
         raise ValueError("EDL image leaves insufficient arena headroom")
     if not any(p[2] <= entry < p[2]+p[4] and p[6] & 1 for p in loads):
@@ -92,6 +96,14 @@ def build(image, command="shecc-rv", min_headroom=32768):
     absolute_count = 0
     relative_count = 0
     table_count = 0
+    reused_bytes = 0
+    # In-place REL conversion is legal only in an isolated file region,
+    # never inside a PT_LOAD or overlapping other section/header bytes.
+    protected = [(0, ehsize), (phoff, phoff + phnum * phsize),
+                 (shoff, shoff + shnum * shsize)]
+    protected += [(p[1], p[1] + p[4]) for p in loads]
+    original_ranges = [(s[4], s[4] + s[5], s) for s in sections
+                       if s[1] != 8 and s[5]]
     for sec in sections:
         if sec[1] not in (SHT_REL, SHT_RELA):
             continue
@@ -144,12 +156,21 @@ def build(image, command="shecc-rv", min_headroom=32768):
             records.extend(struct.pack(">II", address, info))
         if not records:
             raise ValueError("Empty allocated relocation section")
-        align(raw)
-        sec[4] = len(raw)
+        lo, hi = sec[4], sec[4] + sec[5]
+        isolated = (all(hi <= a or b <= lo for a, b in protected) and
+                    all(other is sec or hi <= a or b <= lo
+                        for a, b, other in original_ranges))
+        if isolated and len(records) <= hi - lo:
+            raw[lo:lo + len(records)] = records
+            raw[lo + len(records):hi] = bytes(hi - lo - len(records))
+            reused_bytes += len(records)
+        else:
+            align(raw)
+            sec[4] = len(raw)
+            raw.extend(records)
         sec[5] = len(records)
         sec[1] = SHT_REL
         sec[9] = 8
-        raw.extend(records)
         name = section_name(sec)
         if name.startswith(".rela."):
             sec[0] = len(names)
@@ -159,7 +180,7 @@ def build(image, command="shecc-rv", min_headroom=32768):
         raise ValueError("Missing/incomplete --emit-relocs or too many relocs")
     align(raw)
     marker_offset = len(raw)
-    raw.extend(struct.pack(">III", 0x45445231, BASE, ARENA))
+    raw.extend(struct.pack(">III", 0x45445231, BASE, arena))
     align(raw)
     cmd_offset = len(raw)
     raw.extend(struct.pack(">III", 0x434d4431, 1, 1) +
@@ -186,7 +207,9 @@ def build(image, command="shecc-rv", min_headroom=32768):
         "code_entry_linked": hex(entry),
         "edl_bytes": len(raw),
         "loaded_bytes": high-BASE,
-        "arena_bytes": ARENA,
+        "arena_bytes": arena,
+        "original_elf_bytes": len(image),
+        "relocation_bytes_reused": reused_bytes,
         "arena_headroom": headroom,
         "dir32_relocations": absolute_count,
         "rel32_relocations": relative_count,
@@ -200,8 +223,11 @@ def main():
     cli.add_argument("output", type=Path)
     cli.add_argument("--command", default="shecc-rv")
     cli.add_argument("--report", type=Path)
+    cli.add_argument("--arena-profile", choices=ARENA_PROFILES,
+                     default="compat")
     args = cli.parse_args()
-    payload, report = build(args.source.read_bytes(), command=args.command)
+    payload, report = build(args.source.read_bytes(), command=args.command,
+                            arena=ARENA_PROFILES[args.arena_profile])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(payload)
     if args.report:

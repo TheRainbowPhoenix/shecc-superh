@@ -884,6 +884,10 @@ def main():
     cli.add_argument("--compiler-edl", type=Path, required=True)
     cli.add_argument("--host-sh4", type=Path, required=True)
     cli.add_argument("--report", type=Path, required=True)
+    cli.add_argument("--arena-profile", choices=("compat", "extended",
+                                                  "development"),
+                     default="compat")
+    cli.add_argument("--smoke", action="store_true")
     args = cli.parse_args()
 
     sys.path.insert(0, str(args.ruk.resolve()))
@@ -892,10 +896,20 @@ def main():
     from ruk.jcore.edl_hle import EDLServices
     from run_edl import run
 
-    class Shifted(EXWord):
-        """The same compiler .edl must load at a second arena base."""
-        arena_start = 0x8c700000
-        arena_end = 0x8c7f0000
+    arena_size = {"compat": 0xf0000, "extended": 0x200000,
+                  "development": 0x400000}[args.arena_profile]
+
+    class CompilerMachine(EXWord):
+        arena_start = 0x8c800000
+        arena_end = arena_start + arena_size
+        stack_start = arena_end + 0x8000
+        stack_end = stack_start + 0x8000
+
+    class Shifted(CompilerMachine):
+        """Relocate without changing the compiler or overlapping its stack."""
+        arena_start = (0x8c700000 if args.arena_profile == "compat"
+                       else 0x8c400000)
+        arena_end = arena_start + arena_size
 
     class Writable(EDLServices):
         def invoke(self, name):
@@ -923,13 +937,29 @@ def main():
 
     compiler = args.compiler_edl.resolve(strict=True)
     host = args.host_sh4.resolve(strict=True)
-    EDLImage(compiler.read_bytes())
+    compiler_image = EDLImage(compiler.read_bytes())
+    assert compiler_image.end - compiler_image.base == arena_size
+    if args.arena_profile != "compat":
+        from ruk.jcore.edl import EDLError
+        try:
+            compiler_image.relocated(EXWord.arena_start, EXWord.arena_end,
+                                     lambda _: 0)
+        except EDLError as error:
+            assert "Arena too small" in str(error)
+        else:
+            raise AssertionError("Extended EDL accepted by compatibility arena")
 
+    selected = {
+        name: case for name, case in CASES.items()
+        if not args.smoke or name in (
+            "arithmetic", "countdown_dt", "ssa_live_range_stress")
+    }
+    assert selected and "arithmetic" in selected
     records = []
     with tempfile.TemporaryDirectory(prefix="shecc-sh4-via-ruK-") as tmp:
         directory = Path(tmp)
         (directory / "host").mkdir()
-        for name, (source, expected_rc) in CASES.items():
+        for name, (source, expected_rc) in selected.items():
             src = directory / (name + ".c")
             src.write_text(source)
             for mode in ("O0", "O2"):
@@ -944,7 +974,7 @@ def main():
                 commands = (("--sh4-out", "-O0", src.name, basename)
                             if mode == "O0" else
                             ("--sh4-out", src.name, basename))
-                cpu = EXWord()
+                cpu = CompilerMachine()
                 log = io.StringIO()
                 services = Writable(cpu, directory, compiler,
                                     script="sh4cc-vir",
@@ -1070,13 +1100,13 @@ def main():
                             moved_file.read_bytes() != oracle):
                         raise AssertionError(
                             "Same full shecc EDL failed to emit SH4 at "
-                            "relocated 0x8c700000: status=" +
+                            f"relocated {Shifted.arena_start:#x}: status=" +
                             str(moved_rc) + ", file=" + str(moved_file.exists()) +
                             ", output=" + shifted_log.getvalue())
                     records.append({
                         "case": name, "optimization": mode,
                         "status": "PASS-RELOCATED",
-                        "compiler_load_base": "0x8c700000",
+                        "compiler_load_base": hex(Shifted.arena_start),
                         "compile_steps": moved_steps,
                         "equal_to_host": True
                     })
@@ -1091,7 +1121,7 @@ def main():
             "a[0]=3;a[1]=5;a[2]=7;a[3]=11;"
             "return a[i]+a[3];}\n")
         indexed_target = directory / "indexed-o2.edl"
-        machine = EXWord()
+        machine = CompilerMachine()
         log = io.StringIO()
         service = Writable(
             machine, directory, compiler, script="sh4cc-vir",
@@ -1127,6 +1157,8 @@ def main():
 
     for name in ("branch_loop", "nested_loops", "arithmetic",
                  "unsigned_pow2", "shift_compare"):
+        if name not in selected:
+            continue
         low = next(r["run_steps"] for r in records
                    if r["case"] == name and r["optimization"] == "O0")
         high = next(r["run_steps"] for r in records
@@ -1136,7 +1168,13 @@ def main():
                 f"shecc SSA O2 did not improve {name}: {low} -> {high}")
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(records, indent=2) + "\n")
-    assert len(records) == len(CASES)*2 + 1
+    # Every selected case must run in both modes, plus the relocated
+    # compiler check. The compatibility profile still selects all cases.
+    assert len(records) == len(selected)*2 + 1
+    assert {(r["case"], r["optimization"]) for r in records
+            if r["status"] == "PASS"} == {
+                (name, mode) for name in selected for mode in ("O0", "O2")
+            }
     print(f"PASS {len(records)} fully resident shecc VIR-to-SH4 codegen, "
           "ELF parity and execution tests", flush=True)
 

@@ -27,10 +27,11 @@
  */
 #define SH4_POOL_SOFT_WORDS 240
 
+/* All code positions fit the existing 1800-word emitter capacity. */
 typedef struct {
-    int site;
-    int target;
-    int table_base; /* -1 for BRA, otherwise signed byte offset from table */
+    int16_t site;
+    int16_t target;
+    int16_t table_base; /* -1 for BRA, otherwise word index of table */
 } sh4_vir_fixup_t;
 
 typedef struct {
@@ -97,7 +98,7 @@ static int sh4_vir_supported_type(vir_type_t type)
 
 static int sh4_vir_add_fixup(sh4_vir_state_t *s, int site, int target)
 {
-    if (site < 0 || target < 0 || target >= SH4_VIR_MAX_BLOCKS ||
+    if (site < 0 || site > 32767 || target < 0 || target >= SH4_VIR_MAX_BLOCKS ||
         s->fixup_count >= SH4_VIR_MAX_FIXUPS) {
         sc_fail(&s->code, "VIR SH4 branch/fixup limit exceeded");
         return -1;
@@ -1822,6 +1823,8 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block,
  * Spill colors reuse stack slots only for noninterfering SSA values.
  */
 #define SH4_LIVE_WORDS ((SH4_VIR_MAX_VALUES + 31) / 32)
+#define SH4_CONFLICT_WORDS \
+    ((SH4_VIR_MAX_VALUES * (SH4_VIR_MAX_VALUES - 1) / 2 + 31) / 32)
 typedef struct {
     const vir_value_t *values[SH4_VIR_MAX_VALUES];
     union {
@@ -1831,7 +1834,7 @@ typedef struct {
         } flow;
         uint32_t affinity[SH4_VIR_MAX_VALUES][SH4_LIVE_WORDS];
     } work;
-    uint32_t conflicts[SH4_VIR_MAX_VALUES][SH4_LIVE_WORDS];
+    uint32_t conflicts[SH4_CONFLICT_WORDS];
     unsigned char has_affinity[SH4_VIR_MAX_VALUES];
     int color[SH4_VIR_MAX_VALUES];
 } sh4_vir_liveness_t;
@@ -1846,6 +1849,12 @@ static bool sh4_live_test(const uint32_t *bits, int id)
 static void sh4_live_set(uint32_t *bits, int id)
 {
     bits[id >> 5] |= 1u << (id & 31);
+}
+
+/* The conflict matrix is strictly triangular: only one bit per pair. */
+static int sh4_conflict_bit(int high, int low)
+{
+    return high * (high - 1) / 2 + low;
 }
 
 static void sh4_live_record(sh4_vir_liveness_t *l, const vir_value_t *v)
@@ -1969,7 +1978,7 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
                         (first[i] == end && other->block == b &&
                          sh4_vir_reuse_input(other, v));
                     if (!reuse)
-                        sh4_live_set(l->conflicts[id], ids[i]);
+                        sh4_live_set(l->conflicts, sh4_conflict_bit(id, ids[i]));
                 }
             ids[count] = id;
             first[count] = begin;
@@ -2017,7 +2026,7 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
         if (!l->values[id])
             continue;
         for (int prev = 0; prev < id; prev++)
-            if (l->color[prev] >= 0 && sh4_live_test(l->conflicts[id], prev))
+            if (l->color[prev] >= 0 && sh4_live_test(l->conflicts, sh4_conflict_bit(id, prev)))
                 sh4_live_set(unavailable, l->color[prev]);
         int color = 0;
         while (sh4_live_test(unavailable, color))
@@ -2047,8 +2056,9 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
                 continue;
             if (sh4_live_test(l->work.affinity[id], other))
                 score[color]++;
-            if (other < id ? sh4_live_test(l->conflicts[id], other) :
-                             sh4_live_test(l->conflicts[other], id))
+            if (sh4_live_test(l->conflicts,
+                              other < id ? sh4_conflict_bit(id, other) :
+                                           sh4_conflict_bit(other, id)))
                 blocked |= 1u << color;
         }
         int best = l->color[id];
