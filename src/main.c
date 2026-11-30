@@ -564,6 +564,9 @@ int main(int argc, char *argv[])
             length++;
         }
         command[length] = 0;
+        /* Globals must have concrete offsets before VIR GLOBAL_ADDR is
+         * selected into PC-relative SH4 EDL addresses. */
+        vir_frontend_layout_globals();
         main_func = find_func("main");
         graph = vir_frontend_function(main_func);
         signature = vir_frontend_signature(main_func);
