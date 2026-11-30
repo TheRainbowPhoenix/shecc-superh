@@ -130,6 +130,14 @@ void exit(int code)
     __builtin_longjmp(sh4cc_jump, 1);
 }
 
+/* Unsupported lowering is a compiler failure, not an infinite emulator
+ * loop. Capture newlib abort into the resident EDL return code. */
+void abort(void)
+{
+    sh4cc_exit_code = 134;
+    __builtin_longjmp(sh4cc_jump, 1);
+}
+
 static int shim_resolve(const char *name, char *out)
 {
     typedef int (*fnt)(const char *, char *);
@@ -276,9 +284,8 @@ int _kill(int pid, int sig)
 }
 void _exit(int status)
 {
-    (void) status;
-    for (;;) {
-    }
+    sh4cc_exit_code = status;
+    __builtin_longjmp(sh4cc_jump, 1);
 }
 int _stat(const char *p, struct stat *st)
 {
