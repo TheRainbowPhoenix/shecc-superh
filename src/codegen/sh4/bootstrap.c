@@ -65,9 +65,10 @@ typedef struct {
     int length;
     const char *error;
     int has_return;
-    unsigned int global_bytes; /* Optional zero-initialized VIR globals. */
+    unsigned int global_bytes;   /* Optional zero-initialized VIR globals. */
     const unsigned char *rodata; /* Frontend's decoded, pooled literals. */
-    unsigned int rodata_bytes;   /* Written after global storage, at 4-byte alignment. */
+    unsigned int
+        rodata_bytes; /* Written after global storage, at 4-byte alignment. */
 } sh4cc_compiler;
 
 static int sc_eq(const char *a, const char *b)
@@ -720,9 +721,8 @@ static int sc_build_elf(sh4cc_compiler *c,
                        sc_align4(c->rodata_bytes) + 4;
     if (c->global_bytes > SH4CC_IMAGE_LIMIT ||
         c->rodata_bytes > SH4CC_IMAGE_LIMIT ||
-        (c->rodata_bytes && !c->rodata) ||
-        c->global_bytes % 4 != 0 ||
-        (size_t)c->global_bytes + sc_align4(c->rodata_bytes) >
+        (c->rodata_bytes && !c->rodata) || c->global_bytes % 4 != 0 ||
+        (size_t) c->global_bytes + sc_align4(c->rodata_bytes) >
             SH4CC_IMAGE_LIMIT) {
         *error = "SH4 global data region exceeds capacity/alignment";
         return -1;
@@ -744,12 +744,13 @@ static int sc_build_elf(sh4cc_compiler *c,
     for (int i = 0; i < c->length; i++)
         sh4_write16(output + text + (size_t) i * 2, c->words[i],
                     SH4CC_BIG_ENDIAN);
+
     /* Read-only literals are immutable source bytes from shecc's interned
      * string/constant table. They are included in the loadable image, not
-     * merely assigned a virtual address. This is required for string
-     * indexing and const tables to work in the on-device ELF/EDL loader.
-     * The single PT_LOAD is presently RWX when mutable globals exist; true
-     * read-only memory protection requires a separate load segment.
+     * merely assigned a virtual address. This is required for string indexing
+     * and const tables to work in the on-device ELF/EDL loader. The single
+     * PT_LOAD is presently RWX when mutable globals exist; true read-only
+     * memory protection requires a separate load segment.
      */
     if (c->rodata_bytes)
         memcpy(output + text + sc_align4(code_bytes) + c->global_bytes,

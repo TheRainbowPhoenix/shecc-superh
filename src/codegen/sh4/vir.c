@@ -57,7 +57,7 @@ typedef struct {
     int fixup_count;
     int save_pr;
     int pending_t_block; /* A terminal VIR comparison already sets SH4 T. */
-    int save_r13; /* Block-local SSA allocator uses preserved R13. */
+    int save_r13;        /* Block-local SSA allocator uses preserved R13. */
     unsigned char fast_value[SH4_VIR_MAX_VALUES];
     sh4_vir_function_t functions[SH4_VIR_MAX_FUNCS];
     int function_count;
@@ -152,9 +152,9 @@ static bool sh4_vir_inline_constant(const vir_value_t *v)
 }
 
 /* A short PC-relative literal island is faster and smaller than the nine
- * shift/OR instructions needed to synthesize a 32-bit SH4 immediate.
- * The unconditional BRA skips over the aligned literal data, so no branch
- * or fall-through path ever decodes that data as instructions. The MOV.L
+ * shift/OR instructions needed to synthesize a 32-bit SH4 immediate. The
+ * unconditional BRA skips over the aligned literal data, so no branch or
+ * fall-through path ever decodes that data as instructions. The MOV.L
  * displacement is computed locally and stays valid if the whole EDL moves.
  */
 static void sh4_vir_const(sh4_vir_state_t *s, uint32_t value)
@@ -165,18 +165,18 @@ static void sh4_vir_const(sh4_vir_state_t *s, uint32_t value)
         return;
     }
     int site = sc_emit(c, 0xd000); /* mov.l @(disp8,PC),r0 */
-    int skip = sc_bra(c, -1);     /* BRA plus safe NOP delay slot */
+    int skip = sc_bra(c, -1);      /* BRA plus safe NOP delay slot */
     if (c->length & 1)
         sc_emit(c, sh4_nop()); /* literal must be 4-byte aligned */
     int literal = c->length;
-    sc_emit(c, (uint16_t)(value >> 16));
-    sc_emit(c, (uint16_t)value);
+    sc_emit(c, (uint16_t) (value >> 16));
+    sc_emit(c, (uint16_t) value);
     int base = (site * 2 + 4) & -4;
     int displacement = (literal * 2 - base) / 4;
     if (site < 0 || displacement < 0 || displacement > 255)
         sc_fail(c, "SH4 literal island outside MOV.L PC reach");
     else
-        c->words[site] = (uint16_t)(0xd000u | displacement);
+        c->words[site] = (uint16_t) (0xd000u | displacement);
     sc_patch(c, skip, c->length);
 }
 
@@ -252,10 +252,10 @@ static void sh4_vir_epilogue(sh4_vir_state_t *s)
         sc_emit(c, 0x6df6); /* mov.l @r15+,r13 */
     if (s->save_pr)
         sc_emit(c, 0x4f26); /* lds.l @r15+,pr */
-    /* RTS computes the return address from PR before executing its delay
-     * slot. Restoring preserved R14 is independent of that address and is a
-     * legal SH4 delay-slot operation. This deletes one executed NOP and one
-     * 16-bit word from every emitted return.
+    /* RTS computes the return address from PR before executing its delay slot.
+     * Restoring preserved R14 is independent of that address and is a legal SH4
+     * delay-slot operation. This deletes one executed NOP and one 16-bit word
+     * from every emitted return.
      */
     sc_emit(c, sh4_rts());
     sc_emit(c, 0x6ef6); /* mov.l @r15+,r14 (RTS delay slot) */
@@ -370,8 +370,9 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
         return false;
     u = (uint32_t) v->op1->constant;
     signed_value = (int32_t) u;
-    /* C signed division truncates toward zero, not negative infinity.
-     * For a positive power-of-two divisor d <= 128:
+
+    /* C signed division truncates toward zero, not negative infinity. For a
+     * positive power-of-two divisor d <= 128:
      *
      *   quotient = (x + (x < 0 ? d-1 : 0)) >> log2(d).
      *   remainder = x - (quotient << log2(d)).
@@ -380,8 +381,8 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
      * including INT_MIN. No 32-iteration software divide or FPU is needed.
      * Restrict d<=128 so the bias fits a single SH4 ADD #imm8.
      */
-    if ((v->opcode == VIR_OP_SDIV || v->opcode == VIR_OP_SREM) &&
-        u && u <= 128u && !(u & (u - 1))) {
+    if ((v->opcode == VIR_OP_SDIV || v->opcode == VIR_OP_SREM) && u &&
+        u <= 128u && !(u & (u - 1))) {
         int bits = 0;
         for (uint32_t x = u; x > 1; x >>= 1)
             bits++;
@@ -394,8 +395,8 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
         }
         sh4_vir_load(s, v->op0);
         if (v->opcode == VIR_OP_SREM)
-            sc_emit(c, sh4_mov_rr(0, 3)); /* save original dividend */
-        sc_emit(c, 0x4011);              /* cmp/pz r0 */
+            sc_emit(c, sh4_mov_rr(0, 3));     /* save original dividend */
+        sc_emit(c, 0x4011);                   /* cmp/pz r0 */
         int nonnegative = sc_emit(c, 0x8900); /* bt no-bias */
         sc_emit(c, sh4_add_imm8(0, (int) u - 1));
         sh4_vir_patch8(c, nonnegative, 0x8900, c->length);
@@ -403,8 +404,8 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
         sc_emit(c, 0x401c); /* shad r1,r0: signed right shift */
         if (v->opcode == VIR_OP_SREM) {
             sc_emit(c, sh4_mov_imm8(1, bits));
-            sc_emit(c, 0x401c); /* shad r1,r0: quotient << bits */
-            sc_emit(c, 0x600b); /* neg r0,r0 */
+            sc_emit(c, 0x401c);           /* shad r1,r0: quotient << bits */
+            sc_emit(c, 0x600b);           /* neg r0,r0 */
             sc_emit(c, sh4_add_rr(3, 0)); /* remainder = x - q*d */
         }
         return true;
@@ -470,14 +471,13 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
 
 /* Produce a position-independent address into the image's global/constant
  * region. SH4 MOVA gives the 4-byte-aligned PC base; a relative displacement
- * patched after code generation reaches both globals and read-only literals.
- * No absolute pointer relocation is needed in the generated Toybox module.
+ * patched after code generation reaches both globals and read-only literals. No
+ * absolute pointer relocation is needed in the generated Toybox module.
  */
 static void sh4_vir_image_address(sh4_vir_state_t *s, int byte_offset)
 {
     sh4cc_compiler *c = &s->code;
-    if (byte_offset < 0 ||
-        s->global_count >= SH4_VIR_MAX_GLOBAL_FIXUPS) {
+    if (byte_offset < 0 || s->global_count >= SH4_VIR_MAX_GLOBAL_FIXUPS) {
         sc_fail(c, "SH4 image address fixup capacity exceeded");
         return;
     }
@@ -493,19 +493,17 @@ static void sh4_vir_image_address(sh4_vir_state_t *s, int byte_offset)
     s->globalfix[s->global_count++].byte_offset = byte_offset;
 }
 
-/* Compare/branch fusion: a comparison whose only SSA use is the
- * terminator does not need MOVT, a memory spill, a reload or TST. Keep the
- * condition directly in SH4's T flag and consume it with BT before any
- * subsequent edge-copy instructions can overwrite T. No value needed on a
- * successor or by another instruction is eligible.
+/* Compare/branch fusion: a comparison whose only SSA use is the terminator does
+ * not need MOVT, a memory spill, a reload or TST. Keep the condition directly
+ * in SH4's T flag and consume it with BT before any subsequent edge-copy
+ * instructions can overwrite T. No value needed on a successor or by another
+ * instruction is eligible.
  */
-static bool sh4_vir_terminal_compare(sh4_vir_state_t *s,
-                                     const vir_value_t *v)
+static bool sh4_vir_terminal_compare(sh4_vir_state_t *s, const vir_value_t *v)
 {
     const vir_block_t *b = v->block;
-    if (!b || b->terminator != VIR_TERM_BRANCH ||
-        b->branch_condition != v || b->tail != v ||
-        !v->uses || v->uses->next ||
+    if (!b || b->terminator != VIR_TERM_BRANCH || b->branch_condition != v ||
+        b->tail != v || !v->uses || v->uses->next ||
         v->uses->kind != VIR_USE_BRANCH ||
         (b->last_effect && b->last_effect->order > v->order) ||
         (v->opcode != VIR_OP_EQ && v->opcode != VIR_OP_SLT &&
@@ -514,12 +512,13 @@ static bool sh4_vir_terminal_compare(sh4_vir_state_t *s,
     sh4cc_compiler *c = &s->code;
     sh4_vir_load(s, v->op0);
     if (v->opcode == VIR_OP_EQ && sh4_vir_inline_constant(v->op1)) {
-        sc_emit(c, (uint16_t)(0x8800u | ((uint32_t)v->op1->constant & 255u)));
+        sc_emit(c, (uint16_t) (0x8800u | ((uint32_t) v->op1->constant & 255u)));
     } else {
         sc_emit(c, sh4_mov_rr(0, 1));
         sh4_vir_load(s, v->op1);
-        sc_emit(c, v->opcode == VIR_OP_EQ ? 0x3100 :
-                       v->opcode == VIR_OP_SLT ? 0x3017 : 0x3016);
+        sc_emit(c, v->opcode == VIR_OP_EQ    ? 0x3100
+                   : v->opcode == VIR_OP_SLT ? 0x3017
+                                             : 0x3016);
     }
     s->pending_t_block = b->id;
     return true;
@@ -573,7 +572,7 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
             return;
         }
         sh4_vir_image_address(
-            s, (int)(c->global_bytes + (unsigned int)v->constant));
+            s, (int) (c->global_bytes + (unsigned int) v->constant));
         break;
     case VIR_OP_STACK_ADDR:
         if (!v->addr || v->addr->kind != VIR_ADDRESS_STACK ||
@@ -895,28 +894,27 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
 
 /* Conservative SSA live-interval allocation using one preserved register.
  *
- * The already-allocated R8-R12 frame banks give single-instruction access
- * to the first 96 SSA values. R13 is profitably used only for SSA values
- * outside those banks, where each access otherwise needs address arithmetic.
- * A value is eligible only if all its uses are in its defining basic block,
- * strictly after its definition, and no earlier R13 live interval overlaps.
- * The VIR use-def links include memory effects and branch/return uses.
+ * The already-allocated R8-R12 frame banks give single-instruction access to
+ * the first 96 SSA values. R13 is profitably used only for SSA values outside
+ * those banks, where each access otherwise needs address arithmetic. A value is
+ * eligible only if all its uses are in its defining basic block, strictly after
+ * its definition, and no earlier R13 live interval overlaps. The VIR use-def
+ * links include memory effects and branch/return uses.
  *
  * This is real use/def interval analysis, but *not* a complete multi-register
- * allocator. In particular, block parameters/phi copies, values crossing
- * edges, call results and values with cheap banked loads remain stack-bound.
- * R13 is callee-saved once per function, including recursive calls.
+ * allocator. In particular, block parameters/phi copies, values crossing edges,
+ * call results and values with cheap banked loads remain stack-bound. R13 is
+ * callee-saved once per function, including recursive calls.
  */
 static void sh4_vir_allocate_local_values(sh4_vir_state_t *s,
-                                           const vir_function_t *graph)
+                                          const vir_function_t *graph)
 {
     memset(s->fast_value, 0, sizeof(s->fast_value));
     s->save_r13 = 0;
     for (const vir_block_t *b = graph->blocks; b; b = b->next) {
         int live_until = -1;
         for (const vir_value_t *v = b->head; v; v = v->next) {
-            if (v->id < 16 * (s->bank_count + 1) ||
-                v->id >= s->value_count ||
+            if (v->id < 16 * (s->bank_count + 1) || v->id >= s->value_count ||
                 v->order <= live_until || v->is_block_param ||
                 v->opcode == VIR_OP_CONST || v->opcode == VIR_OP_LOAD ||
                 v->opcode == VIR_OP_CALL || v->opcode == VIR_OP_PARAM)
@@ -924,8 +922,7 @@ static void sh4_vir_allocate_local_values(sh4_vir_state_t *s,
             int last = -1, uses = 0;
             bool local_only = true;
             for (const vir_use_t *use = v->uses; use; use = use->next) {
-                if (use->kind == VIR_USE_EDGE ||
-                    vir_use_block(use) != b ||
+                if (use->kind == VIR_USE_EDGE || vir_use_block(use) != b ||
                     vir_use_order(use) <= v->order) {
                     local_only = false;
                     break;
@@ -1093,17 +1090,18 @@ static int sh4_vir_compile(const vir_function_t *graph,
         return -1;
     }
     memset(s, 0, sizeof(*s));
-    /* The source's decoded literals already live in elf_rodata. Preserve
-     * their exact bytes (including embedded NUL and wide-character units)
-     * in the generated EDL instead of leaving unresolved RO addresses.
+
+    /* The source's decoded literals already live in elf_rodata. Preserve their
+     * exact bytes (including embedded NUL and wide-character units) in the
+     * generated EDL instead of leaving unresolved RO addresses.
      */
     if (elf_rodata && elf_rodata->size > 0) {
         if (elf_rodata->size > SH4_VIR_MAX_GLOBAL_BYTES) {
             *error = "SH4 read-only literal table exceeds image capacity";
             return -1;
         }
-        s->code.rodata = (const unsigned char *)elf_rodata->elements;
-        s->code.rodata_bytes = (unsigned int)elf_rodata->size;
+        s->code.rodata = (const unsigned char *) elf_rodata->elements;
+        s->code.rodata_bytes = (unsigned int) elf_rodata->size;
     }
     if (GLOBAL_FUNC && GLOBAL_FUNC->stack_size > 0) {
         if (GLOBAL_FUNC->stack_size > SH4_VIR_MAX_GLOBAL_BYTES) {
