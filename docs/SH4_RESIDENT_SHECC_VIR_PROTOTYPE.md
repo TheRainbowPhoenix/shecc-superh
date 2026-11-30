@@ -1,167 +1,175 @@
-# Full shecc SSA/VIR compiler running on SuperH: RuK prototype
+# Unified relocatable shecc SSA/VIR compiler running as SH4 EDL
 
-**Status: experimental proof-of-execution, NOT a deployable EX-word applet.**
-Date: 30 November 2026. Work is on branch `sh4cc`, not master.
+**Status: emulator-validated development build, NOT hardware-certified.**
+Date: 30 November 2026. Development branch: `sh4cc`.
+The output is **one** `sh4cc-full-vir.edl`, applet command `sh4cc-vir`,
+containing the *original shecc C frontend, SSA/VIR optimizer, RV32 output
+backend and experimental SH4 codegen*. It is distinct from the existing
+smaller SON5H-derived `sh4cc.edl` compatibility compiler.
 
-## What is now real
+## How to use the single EDL
 
-The existing single-translation-unit `src/main.c` was compiled by
-`sh4a_nofpueb-elf-gcc` into **SH4A big-endian native instructions**, without
-replacing its original C frontend, SSA builder, optimizer or backends.
-`tools/sh4cc_rv32_edl_bridge.c` uses Toybox's SHL1 service table for
-`open/read/write/lseek` and bounded heap allocation. An experimental EDL
-wrapper built by `tools/sh4cc_rv32_native_pack.py` lets pinned RuK load and
-run that **complete shecc compiler on the SH4 CPU**.
+Toybox SHL1 arguments (the file path is resolved through the Toybox host):
 
-The developer EDL supports:
-- `shecc-rv [ -O0 ] source.c out.elf`: original shecc frontend, VIR,
-  RV32 backend and ELF32LE RISC-V file serialization.
-- `shecc-rv --sh4-out [ -O0 ] source.c out.edl`: the **same frontend
-  and SSA/VIR optimizer**, but select `src/codegen/sh4/vir.c` and write
-  SuperH ELF32BE EDL. The extension also supports basic `.hh3` and
-  experimental `.exe` through the existing serializer.
+    sh4cc-vir source.c out-rv32.elf             # RV32 little-endian
+    sh4cc-vir -O0 source.c out-rv32.elf
+    sh4cc-vir --sh4-out source.c program.edl    # SH4BE / optimized VIR
+    sh4cc-vir -O0 --sh4-out source.c program.edl
+    sh4cc-vir --memory-stats --sh4-out source.c program.edl
 
-These are not the `-O0/-O1/-O2` controls of the SON5H-derived resident
-`sh4cc.edl`. In this development wrapper `-O0` maps to original shecc's
-`--no-opt`, and omitting it means original shecc's optimized VIR pipeline.
+The original shecc frontend performs preprocessing, parsing, SSA
+construction, SCCP/GVN/LICM/DCE and other optimization passes **inside
+the SH4 code running in RuK**. RISC-V or SH4 is selected *only after*
+the frontend and optimizer. `-O0` disables the shecc optimizer;
+omitting it enables the original shecc optimized path. A `--no-libc`
+linking mode is used internally until native standard library support
+and SH4 ABI profiling are complete.
 
-The shipped, previously verified `sh4cc.edl` still runs the SON5H-derived
-AST optimizer and has broader C capability. Do not replace it with this
-prototype until its includes, memory handling, SH4 calls/arrays/ABIs and
-full Toybox loading are validated.
+The tested EDL can be downloaded from the
+[unified GitHub Actions workflow](https://github.com/TheRainbowPhoenix/shecc-superh/actions/workflows/sh4cc-rv32-on-sh4.yml).
+It is experimental and should **not yet be installed on physical hardware**.
 
-## Original shecc/RV32 differential regression
+## Real relocation, not fixed-address emulation
 
-[RuK job on branch sh4cc](https://github.com/TheRainbowPhoenix/shecc-superh/actions/workflows/sh4cc-rv32-on-sh4.yml)
-cross-builds original shecc for SH4 and executes it as a Toybox-like EDL.
-It then compares the **entire** generated RV32 ELF against `out/shecc` on
-a native host with the identical RISC-V configuration.
+`tools/sh4cc_rv32_native_pack.py` requires GNU SH4
+`-Wl,--emit-relocs`, validates every allocated ELF32BE relocation and
+converts allocated GNU `SHT_RELA` records to EDL `SHT_REL` records
+after GNU ld has resolved the in-image addends. Unsupported relocations,
+out-of-range sites, undefined targets and ELF dynamic imports are rejected.
 
-| Source | VIR optimizer | SH4 compiler steps (RuK) | Generated RISC-V ELF | Full byte equality |
-|---|---|---:|---:|---|
-| Arithmetic constant | O0 | 510,768 | 4,492 B | Yes |
-| Arithmetic constant | O2 | 529,115 | 4,492 B | Yes |
-| Runtime-dependent loop | O0 | 755,256 | 4,492 B | Yes |
-| Runtime-dependent loop | O2 | 784,454 | 4,492 B | Yes |
+The current unified compiler ELF uses a reference link VMA
+`0x8c800000`, which is **not** a required runtime load address. Its
+relocation records are applied by RuK's actual EDL loader:
 
-The generated ELF has valid ELF32 little-endian program/section headers,
-RV32 machine type 243 and complete target program bytes.
+| Item | Verified unified EDL |
+| --- | ---: |
+| EDL file | 635,640 bytes |
+| Linked memory image | 920,408 bytes |
+| EDL arena size | 983,040 bytes (`0xF0000`) |
+| Static image headroom | 62,632 bytes |
+| `R_SH_DIR32` sites | 9,369 |
+| `R_SH_REL32` sites | 4 |
+| Allocated relocation sections | 6 |
 
-**Critical bug fixed:** original `src/elf.c` copied ELF32 section/program
-header structs directly into the output. That worked on x64 for RV32 output,
-but emitted byte-swapped headers on big-endian SH4. Both writes now serialize
-all fields explicitly in the *target* byte order. This is the most important
-cross-endian regression discovered in the first stage.
+The **same input EDL** compiled the same C to byte-identical RV32 ELF
+when loaded at `0x8c800000` and at `0x8c700000`. The exact same EDL
+also compiled optimized SH4 EDL at both bases, with host-byte-identical
+output. Furthermore, three generated SH4 programs (recursive call,
+global array/pointer and initialized global pointer) executed correctly
+after loading at a second output-program arena. No relinking or patching
+was needed between these tests.
 
-## Original shecc/VIR/SH4 on-device execution regression
+**This does not verify the physical EX-word firmware's EDL loader.** It
+must be checked whether firmware uses the same section/relocation rules
+and exposes sufficient image arena and separate stack space.
 
-The SH4 native build also enables `SH4CC_VIR_EXPERIMENT` and compiles the
-host-only SH4 emitter in the *same* resident image. Each generated SuperH EDL
-is compared byte-for-byte against a hosted shecc `--sh4-out` compiler built
-with the same RISC-V target configuration. The emitted programs then execute
-inside a **second**, clean RuK instance, checking their integer results.
+## Bounded heap and stack guard
 
-| Source | O0 run steps | O2 run steps | Expected return |
-|---|---:|---:|---:|
-| Arithmetic | 19 | 8 | 12 |
-| Branch and loop | 657 | 452 | 40 |
-| Negative division/remainder | 796 | 784 | 23 |
-| Nested loops | 1,173 | 854 | 90 |
+`tools/sh4cc_rv32_edl_bridge.c` supplies an EDL1/SHL1-compatible file
+and memory adapter. It validates ABI magic/version/`api.size`, the
+`0xF0000` arena, image end, and a **separate native stack range**.
+The runtime refuses entry when the image leaves under 32 KiB headroom
+or the host stack is under 16 KiB; a configured 8 KiB reserve is
+sampled whenever the allocator is entered.
 
-These tests demonstrate that `vir_frontend_optimize` is active **inside
-the SH4-resident process** and its results reach the SH4 emitter correctly.
-They are not evidence that this emitter handles all C or all possible VIR ops.
-Additional unsigned power-of-two and SH4 variable-shift cases are in CI.
+The allocator uses a bounded, 380,000-byte 8-byte-aligned static heap,
+a 16-byte free-list header with validity marker, validated frees,
+coalescing, checked multiplication/size overflow, and controlled OOM
+errors. `_sbrk` explicitly rejects requests, avoiding a second
+newlib allocator overlapping the same heap. `--memory-stats` prints:
 
-## SH4 register-bank instruction selection
+    sh4cc-memory: heap_peak_bytes=N
+    sh4cc-memory: heap_alloc_failures=N
+    sh4cc-memory: stack_used_sampled_bytes=N
+    sh4cc-memory: loaded_image_bytes=N
+    sh4cc-memory: image_headroom_bytes=N
 
-The original VIR SH4 prototype stored almost every SSA value on the stack.
-Accesses after slot 15 required multi-instruction frame address arithmetic.
-The improved emitter uses R8-R12 as **callee-saved banks of 16 consecutive
-32-bit frame slots**. Each bank allows a single `mov.l @(disp,Rm),Rn`
-or `mov.l Rm,@(disp,Rn)`; it saves/restores the used bank registers and
-initializes bank pointers from R14 at function entry.
+The RuK test verifies these numbers, source-output parity and
+fail-closed refusal of a **4 KiB** advertised Toybox stack. Stack use is
+*sampled*, not continuously hardware-protected: deep recursion without
+allocation can bypass sampling. Thus real-device stack-safety
+certification, out-of-memory fuzzing and heap fragmentation stress
+tests remain future work.
 
-The branch-loop test fell from about 1,067 instructions in the older
-spill-based backend to **452** with banking and existing SSA optimizations.
-It is a **frame-address optimization**, not yet proper liveness-based
-register allocation of SSA values. Native SH4 integer shifts now use
-SHAD/SHLD and power-of-two unsigned divisions use SHLR/AND patterns.
-These require dedicated correctness tests for high unsigned values and
-arithmetic right shifts.
+## SH4 VIR machine-code subset that executes correctly
 
-## Current resident RAM budget
+The SH4 compiler selects integer SH4A/no-FPU instructions with 16-bit
+big-endian encoding and correct branch delay slots.
 
-Measured prototype, pinned toolchain:
+- **Integer SSA:** signed/unsigned arithmetic, multiply, 32-iteration
+  software signed/unsigned DIV/MOD, short-circuit CFG phi arguments,
+  comparisons and native SHAD/SHLD shifts. Constant power-of-two
+  unsigned division/modulo use SHLR/AND.
+- **Frame layout:** each sized stack allocation/array has aligned,
+  non-overlapping storage. R8-R12 are saved callee-preserved base
+  registers for 16-slot frame banks, reducing address calculations
+  although SSA values still spill.
+- **Pointers:** byte, halfword and word load/store, sign/zero extension,
+  runtime array indexing, pointer aliases and byte-offset pointer
+  arithmetic.
+- **Direct calls:** collect reachable functions into one code image,
+  pass up to four scalar/pointer arguments in R4-R7, return in R0,
+  save/restore PR when required, fix up PC-relative BSR calls, support
+  nested calls and recursion. The code-size/BSR range is deliberately
+  bounded and unsupported indirect/external calls produce an error.
+- **Globals:** sized zero-initialized mutable scalar/array data,
+  position-independent `MOVA + PC-relative delta` pointer
+  materialization, and actual **startup initialization from the original
+  global VIR graph**, including initialized scalar/array and pointers to
+  another global. The startup preserves the external Toybox PR before
+  transferring into main.
 
-| Component | Byte count |
-|---|---:|
-| SH4 `.text` | 387,316 |
-| `.data` | 636 |
-| `.bss` | 525,728 |
-| Total linked sections | 913,680 |
-| Highest PT_LOAD byte offset | 913,696 |
-| Test EDL arena size | 983,040 (0xF0000) |
-| Unallocated arena headroom before stack | 69,344 |
+Current generated code uses writable data appended to a loadable
+executable section for simplicity. A proper split RX `.text` and RW
+`.data`/`.bss` layout is still needed for full ABI and firmware
+compatibility. General imports, varargs, indirect calls, more than
+four scalar arguments, aggregate returns, C library calls, floating
+point, general string literal/RODATA handling and a full liveness-based
+SH4 register allocator remain unsupported.
 
-This is **very tight**. The experimental resident compiler uses
-`SH4CC_EDL_SMALL_ARENAS`: default arena 8 KiB, small arena 4 KiB, large
-arena 16 KiB, MAX_CODE 16 KiB and constrained ELF output tables.
-The SHL1 adapter also has a 380,000-byte fixed heap with reclamation.
-Large C files will run out of memory; no OOM/stack margin guarantee yet.
-Compiler step counts are RuK interpreter steps, not physical SH4 cycles.
+## RuK regression criteria
 
-## Safety, ABI and deployment limitations
+[Unified full-shecc workflow](https://github.com/TheRainbowPhoenix/shecc-superh/actions/workflows/sh4cc-rv32-on-sh4.yml)
+builds the **one** unified EDL, then executes both original shecc RV32
+and SH4 paths from exactly that same file:
 
-1. `tools/sh4cc_rv32_native_pack.py` targets **exactly** 0x8c800000 and
-   uses a minimal relocation anchor. The package is **not truly relocatable**
-   and must not be installed on an actual EX-word until all R_SH relocations,
-   imports and physical memory requirements are handled correctly.
-2. The proof-of-concept adapter still uses `--allow-multiple-definition`
-   to resolve its allocator symbols against newlib. The allocator, heap/stack
-   coexistence and syscall stubs must be audited or replaced.
-3. The ToolBox `file_write` host service is absent from RuK ewxord; the
-   test emulates only that specific sandboxed host-service ABI. Real flash
-   writes, file paths, and persistence are **not verified** on hardware.
-4. The `src/main.c` build uses `ARCH=riscv` as a 32-bit frontend layout,
-   and `--sh4-out` as the output selector. A proper `ARCH=sh4` target
-   definition, preprocessor macros and distinct ELF/ABI target profile
-   remain necessary.
-5. The VIR SH4 compiler still supports only a subset: primarily one
-   `int main(void)`, scalar arithmetic, branches and returns. Dynamic
-   arbitrary function calls, aggregate/array addressing, globals, full
-   relocation, little-endian SH4 and complex C remain to be added.
+- RV32: two input programs × O0/O2, **complete ELF byte equality** with
+  hosted original shecc, a relocated run, and a deliberately undersized
+  stack rejected without writing output (**6 regression records**).
+- SH4: 19 input cases × O0/O2, generated EDL byte equality with
+  hosted shecc VIR, execution in new RuK instances with exact expected
+  result, and a relocated compiler EDL (**39 regression records**).
+  Includes arrays/typed pointers, direct/nested/recursive calls,
+  global scalars/arrays, initialized globals and initialized pointers.
+- Independent generated-program load bases additionally check
+  initialized global pointer, global array and factorial code.
+- An array-index probe rejects or correctly executes unsupported
+  combinations, but cannot hang the simulator indefinitely.
 
-## Next optimization and completion work
+**All 45 logged records passed** in the first unified build, before
+adding numerical memory-telemetry assertions. This is correctness
+and byte parity under RuK; it is not a physical SH4 cache/pipeline
+cycle measurement, an ABI-compliant C99 implementation or a guarantee
+of real hardware compatibility.
 
-1. **Make the EDL portable and safe**: real relocation processing, ABI
-   validation, remove the newlib malloc collision, add heap/stack guards
-   and reliable OOM errors. Make absolute arena-base independence a RuK
-   test by deliberately changing the relocation base.
-2. **Increase native shecc source capacity** without exceeding the SH4
-   resident arena: reclaim per-function VIR scratch, stream output,
-   bound optimizer tables, reduce duplicate C/ELF buffers. Report peak
-   memory and compile steps for each C source.
-3. **Complete SH4 VIR lowering**: typed memory loads/stores, globals,
-   arrays, soft-div, function calls/ABI, T-bit dependencies and branch
-   delay slots. Require full nine advanced `observed[16]` oracles before
-   retiring the legacy SON5H-derived compiler.
-4. **Allocate actual SSA values to registers** using shecc liveness/live
-   intervals, constrained SH4 addressing and phi-copy resolution. Current
-   banked frames are an efficient interim strategy but still spill every
-   SSA intermediate.
-5. **Target-specific optimizations**: load/store base+disp folding,
-   constant materialization and literal pooling; SHAD/SHLD for variable
-   signed/unsigned shifts; unsigned power-of-two quotient/remainder;
-   signed constant division using bias corrections; efficient compare and
-   T-bit fusion; local delay-slot scheduling with proven dependencies;
-   optimized function prologue and caller/callee preservation.
-6. **Benchmark against GCC and SON5H in RuK** on volatile integer loops,
-   pointers, arrays, recursion, RC4/CRC/MD5/SHA-256 and two unchanged
-   Toybox C modules. Report correctness, code bytes, main steps, compiler
-   steps and peak resident memory separately. Do not claim hardware
-   cycle-level speed or full ABI portability from emulator-only tests.
+## Next milestones before physical deployment
 
-The eventual desired deployment is an optimized `sh4cc.edl` using the
-complete shecc frontend and SSA/VIR pipeline, with the SON5H-derived
-compiler available as a compatibility fallback until parity.
+1. Validate the **actual firmware** relocations, loader, SHL1 ABI,
+   file-write behavior, arena size, stack mapping and EDL call/return
+   contract on a spare/test device. Fail closed on unsupported API
+   fields and never test writes to valuable user files first.
+2. Split RX code from RW global data/BSS, implement proper ELF sections
+   and compatible initializers, target-specific ELF/ABI definitions,
+   and exact external symbol relocation rules.
+3. Add C front-end/string/struct/library coverage and make the full
+   resident compiler pass the original **nine SON5H advanced** programs
+   and pinned Toybox sources. Keep SON5H as fallback until parity.
+4. Add SH4-constrained liveness register allocation, ABI stack args
+   and long calls, T-bit effects and delay-slot scheduling; track
+   RuK instructions vs GCC -O0/-O1/-O2/-Os and SON5H.
+5. Fuzz allocator failures, ensure OOM never corrupts host RAM,
+   verify actual stack bounds beyond sampled high-water, and add
+   a two-stage self-hosting benchmark under the resource cap.
+
+Related planning:
+[`docs/SH4_ONDEVICE_SSA_VIR_PLAN.md`](SH4_ONDEVICE_SSA_VIR_PLAN.md).
