@@ -18,6 +18,8 @@
 #define SH4_VIR_MAX_FRAME 4096
 #define SH4_VIR_MAX_FUNCS 8
 #define SH4_VIR_MAX_CALLS 64
+#define SH4_VIR_MAX_GLOBAL_FIXUPS 128
+#define SH4_VIR_MAX_GLOBAL_BYTES 4096
 
 typedef struct {
     int site;
@@ -37,6 +39,11 @@ typedef struct {
 } sh4_vir_callfix_t;
 
 typedef struct {
+    int site;
+    int byte_offset;
+} sh4_vir_globalfix_t;
+
+typedef struct {
     sh4cc_compiler code;
     int value_count;
     int stack_root_base;
@@ -53,6 +60,8 @@ typedef struct {
     int function_count;
     sh4_vir_callfix_t callfix[SH4_VIR_MAX_CALLS];
     int call_count;
+    sh4_vir_globalfix_t globalfix[SH4_VIR_MAX_GLOBAL_FIXUPS];
+    int global_count;
 } sh4_vir_state_t;
 
 static sh4_vir_state_t sh4_vir_state;
@@ -398,6 +407,34 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
     case VIR_OP_CONST:
         sc_const(c, (uint32_t) v->constant);
         break;
+    case VIR_OP_GLOBAL_ADDR: {
+        if (!v->addr || v->addr->kind != VIR_ADDRESS_GLOBAL ||
+            !v->addr->name ||
+            s->global_count >= SH4_VIR_MAX_GLOBAL_FIXUPS) {
+            sc_fail(c, "SH4 global address lacks metadata or fixup capacity");
+            return;
+        }
+        int offset = vir_frontend_global_offset(v->addr->name, NULL);
+        if (offset < 0 || (unsigned) offset + v->addr->size >
+            c->global_bytes) {
+            sc_fail(c, "SH4 global address outside allocated image");
+            return;
+        }
+        /* MOVA computes a relocatable PC base using only local SH4 code.
+         * Materialize a link-time relative displacement, rather than an
+         * absolute pointer requiring a separate ELF relocation entry. */
+        int site = sc_emit(c, 0xc700); /* mova @(0,PC),r0 */
+        sc_emit(c, sh4_mov_rr(0, 1));
+        sc_emit(c, sh4_mov_imm8(0, 0));
+        for (int i = 0; i < 4; i++) {
+            sc_emit(c, 0x4018); /* shll8 r0 */
+            sc_emit(c, 0xcb00); /* or #imm,r0 (patched later) */
+        }
+        sc_emit(c, sh4_add_rr(1, 0));
+        s->globalfix[s->global_count].site = site;
+        s->globalfix[s->global_count++].byte_offset = offset;
+        break;
+    }
     case VIR_OP_STACK_ADDR:
         if (!v->addr || v->addr->kind != VIR_ADDRESS_STACK ||
             v->addr->slot >= SH4_VIR_MAX_VALUES) {
@@ -855,6 +892,14 @@ static int sh4_vir_compile(const vir_function_t *graph,
         return -1;
     }
     memset(s, 0, sizeof(*s));
+    if (GLOBAL_FUNC && GLOBAL_FUNC->stack_size > 0) {
+        if (GLOBAL_FUNC->stack_size > SH4_VIR_MAX_GLOBAL_BYTES) {
+            *error = "SH4 global data exceeds output image capacity";
+            return -1;
+        }
+        s->code.global_bytes = (unsigned int)
+            ((GLOBAL_FUNC->stack_size + 3) & -4);
+    }
     s->functions[0].name = "main";
     s->functions[0].graph = graph;
     s->functions[0].signature = signature;
@@ -916,6 +961,23 @@ static int sh4_vir_compile(const vir_function_t *graph,
         }
         s->code.words[s->callfix[i].site] =
             (uint16_t) (0xb000 | (delta & 4095));
+    }
+    /* The zero-initialized global region immediately follows the aligned
+     * code stream. Resolve each MOVA-relative delta after all callees
+     * have been emitted, preserving independent EDL runtime rebasing. */
+    for (int i = 0; i < s->global_count; i++) {
+        int site = s->globalfix[i].site;
+        int target = (int) sc_align4((size_t) s->code.length * 2) +
+                     s->globalfix[i].byte_offset;
+        int base = ((site * 2 + 4) & -4);
+        uint32_t delta = (uint32_t) (target - base);
+        if (site < 0 || site + 12 > s->code.length) {
+            *error = "SH4 global PC materialization fixup out of range";
+            return -1;
+        }
+        for (int j = 0; j < 4; j++)
+            s->code.words[site + 4 + j * 2] =
+                (uint16_t) (0xcb00u | ((delta >> (24 - 8 * j)) & 255u));
     }
     if (s->code.error) {
         *error = s->code.error;
