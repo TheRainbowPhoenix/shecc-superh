@@ -213,12 +213,18 @@ def main():
                 if name == "arithmetic" and mode == "O2":
                     # Relocation is a loader property: do not rebuild
                     # the compiler or patch code differently for this test.
-                    moved_file = directory / "arithmetic-shifted.edl"
+                    # The output basename is part of Toybox's .edl.cmd
+                    # manifest, so it must match the host oracle exactly.
+                    # Use another directory, not a different command name.
+                    moved_dir = directory / "shifted"
+                    moved_dir.mkdir(exist_ok=True)
+                    (moved_dir / src.name).write_text(source)
+                    moved_file = moved_dir / basename
                     shifted = Shifted()
                     shifted_log = io.StringIO()
                     moved_services = Writable(
-                        shifted, directory, compiler, script="shecc-rv",
-                        args=("--sh4-out", src.name, moved_file.name),
+                        shifted, moved_dir, compiler, script="shecc-rv",
+                        args=("--sh4-out", src.name, basename),
                         output=shifted_log)
                     moved_symbols = run_edl(
                         shifted, compiler, moved_services)
@@ -229,8 +235,9 @@ def main():
                             moved_file.read_bytes() != oracle):
                         raise AssertionError(
                             "Same full shecc EDL failed to emit SH4 at "
-                            "relocated 0x8c700000: " +
-                            shifted_log.getvalue())
+                            "relocated 0x8c700000: status=" +
+                            str(moved_rc) + ", file=" + str(moved_file.exists()) +
+                            ", output=" + shifted_log.getvalue())
                     records.append({
                         "case": name, "optimization": mode,
                         "status": "PASS-RELOCATED",
