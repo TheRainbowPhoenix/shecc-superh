@@ -5,7 +5,8 @@ ENTRY(_main)
 SECTIONS
 {
   . = 0x8c700000;
-  .text : ALIGN(4) { *(.text .text.*) *(.rodata .rodata.*) }
+  .text : ALIGN(4) { *(.text .text.*) }
+  .rodata : ALIGN(4) { *(.rodata .rodata.*) }
   .data : ALIGN(4) { *(.data .data.*) }
   .bss (NOLOAD) : ALIGN(4) { *(.bss .bss.*) *(COMMON) }
   /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
