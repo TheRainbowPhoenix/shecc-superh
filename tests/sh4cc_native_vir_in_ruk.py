@@ -48,6 +48,27 @@ CASES = {
     return sum;
 }
 """, 90),
+    "unsigned_pow2": ("""int main(void)
+{
+    volatile unsigned int x = 0xf1234567u;
+    unsigned int q = x / 16u;
+    unsigned int r = x % 16u;
+    return (q ^ r) & 255u;
+}
+""", 81),
+    "shift_compare": ("""int main(void)
+{
+    volatile unsigned int x = 0xf1234567u;
+    volatile unsigned int y = 3u;
+    volatile int neg = -1024;
+    volatile int amount = 4;
+    unsigned int q = x >> amount;
+    unsigned int shifted = (x & 255u) << amount;
+    int right = neg >> amount;
+    int cmp = y < x ? 7 : 0;
+    return ((q ^ shifted) & 255u) + (right + 64) + cmp;
+}
+""", 45),
 }
 
 
@@ -152,7 +173,8 @@ def main():
                 }
                 records.append(record)
                 print(json.dumps(record), flush=True)
-    for name in ("branch_loop", "nested_loops", "arithmetic"):
+    for name in ("branch_loop", "nested_loops", "arithmetic",
+                 "unsigned_pow2", "shift_compare"):
         low = next(r["run_steps"] for r in records
                    if r["case"] == name and r["optimization"] == "O0")
         high = next(r["run_steps"] for r in records
