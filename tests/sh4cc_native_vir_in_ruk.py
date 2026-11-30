@@ -481,6 +481,74 @@ int main(void)
     return x + (seed + 100u) / 7u;
 }
 """, 42),
+    "t_signed_zero": ("""int classify(int x)
+{
+    if (x < 0) return 11;
+    if (0 < x) return 23;
+    return 37;
+}
+int main(void)
+{
+    volatile int a = -9, b = 8, c = 0;
+    return classify(a) + classify(b) + classify(c);
+}
+""", 71),
+    "t_inverted_compare": ("""int main(void)
+{
+    volatile int a = 4, b = 7;
+    int score = 0;
+    if (!(a < b)) score += 1;
+    if (!(b < a)) score += 2;
+    if ((a == b) == 0) score += 4;
+    if ((a != b) == 0) score += 8;
+    if (b >= a) score += 16;
+    if (a >= b) score += 32;
+    return score;
+}
+""", 22),
+    "t_unsigned_compare": ("""int main(void)
+{
+    volatile unsigned int a = 0x80000000u, b = 1u;
+    int score = 0;
+    if (a < b) score += 1;
+    if (b < a) score += 2;
+    if (a >= b) score += 4;
+    if (b >= a) score += 8;
+    return score;
+}
+""", 6),
+    "t_live_result": ("""int probe(int x, int y)
+{
+    int lt = x < y;
+    volatile int saved = lt;
+    int sum = x + y;
+    if (lt)
+        return sum + saved + lt + 10;
+    return sum + saved + lt + 20;
+}
+int main(void)
+{
+    volatile int a = 4, b = 7;
+    return probe(a,b) + probe(b,a);
+}
+""", 54),
+    "t_clobber_barriers": ("""int bump(int x) { return x < 0 ? 1 : 2; }
+int probe(int x, int y)
+{
+    int less = x < y;
+    int shifted = x >> 1;
+    volatile int saved = shifted;
+    int other = bump(y);
+    if (less)
+        return saved + other + 10;
+    return saved + other + 20;
+}
+int main(void)
+{
+    volatile int a = 4, b = 8;
+    return probe(a,b) + probe(b,a);
+}
+""", 40),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;

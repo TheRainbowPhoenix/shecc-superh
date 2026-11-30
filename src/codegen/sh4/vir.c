@@ -62,7 +62,12 @@ typedef struct {
     sh4_vir_fixup_t fixups[SH4_VIR_MAX_FIXUPS];
     int fixup_count;
     int save_pr;
-    int pending_t_block; /* A terminal VIR comparison already sets SH4 T. */
+    int pending_t_block;
+    bool pending_t_true;
+    const vir_value_t *t_root;
+    bool t_invert;
+    bool t_materialize;
+    unsigned char t_skip[SH4_VIR_MAX_VALUES];
     unsigned int saved_regs; /* bit 0..5 = preserved R8..R13 */
     unsigned char fast_value[SH4_VIR_MAX_VALUES]; /* register or zero */
     int spill_slot[SH4_VIR_MAX_VALUES];
@@ -581,12 +586,6 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
         sc_emit(c, sh4_add_imm8(0, (int) delta));
         return true;
     }
-    if (v->opcode == VIR_OP_EQ && signed_value >= -128 && signed_value <= 127) {
-        sh4_vir_load(s, v->op0);
-        sc_emit(c, (uint16_t) (0x8800u | (u & 255u))); /* cmp/eq #imm,r0 */
-        sc_emit(c, 0x0029);                            /* movt r0 */
-        return true;
-    }
     if (u > 255u)
         return false;
     if (v->opcode == VIR_OP_BITAND || v->opcode == VIR_OP_BITOR ||
@@ -625,35 +624,194 @@ static void sh4_vir_image_address(sh4_vir_state_t *s, int byte_offset)
     s->globalfix[s->global_count++].byte_offset = byte_offset;
 }
 
-/* Compare/branch fusion: a comparison whose only SSA use is the terminator does
- * not need MOVT, a memory spill, a reload or TST. Keep the condition directly
- * in SH4's T flag and consume it with BT before any subsequent edge-copy
- * instructions can overwrite T. No value needed on a successor or by another
- * instruction is eligible.
- */
-static bool sh4_vir_terminal_compare(sh4_vir_state_t *s, const vir_value_t *v)
+static bool sh4_vir_is_compare(const vir_value_t *v)
 {
-    const vir_block_t *b = v->block;
-    if (!b || b->terminator != VIR_TERM_BRANCH || b->branch_condition != v ||
-        b->tail != v || !v->uses || v->uses->next ||
-        v->uses->kind != VIR_USE_BRANCH ||
-        (b->last_effect && b->last_effect->order > v->order) ||
-        (v->opcode != VIR_OP_EQ && v->opcode != VIR_OP_SLT &&
-         v->opcode != VIR_OP_ULT))
+    return v && (v->opcode == VIR_OP_EQ || v->opcode == VIR_OP_SLT ||
+                 v->opcode == VIR_OP_ULT);
+}
+
+/* Only explicitly T-neutral emitter operations may appear between a
+ * comparison and its consumer. Unknown operations, shifts, division,
+ * other comparisons and calls are barriers, even if a particular
+ * immediate form happens not to modify T.
+ */
+static bool sh4_vir_preserves_t(const vir_value_t *v)
+{
+    if (v->is_block_param || v->opcode == VIR_OP_PARAM ||
+        v->opcode == VIR_OP_LOAD || v->opcode == VIR_OP_CALL)
+        return true;
+    switch (v->opcode) {
+    case VIR_OP_CONST:
+    case VIR_OP_GLOBAL_ADDR:
+    case VIR_OP_RODATA_ADDR:
+    case VIR_OP_STACK_ADDR:
+    case VIR_OP_NEG:
+    case VIR_OP_BITNOT:
+    case VIR_OP_ZEXT:
+    case VIR_OP_SEXT:
+    case VIR_OP_TRUNC:
+    case VIR_OP_PTRTOINT:
+    case VIR_OP_INTTOPTR:
+    case VIR_OP_ADD:
+    case VIR_OP_SUB:
+    case VIR_OP_MUL:
+    case VIR_OP_BITAND:
+    case VIR_OP_BITOR:
+    case VIR_OP_BITXOR:
+    case VIR_OP_PTRADD:
+        return true;
+    default:
         return false;
-    sh4cc_compiler *c = &s->code;
-    sh4_vir_load(s, v->op0);
-    if (v->opcode == VIR_OP_EQ && sh4_vir_inline_constant(v->op1)) {
-        sc_emit(c, (uint16_t) (0x8800u | ((uint32_t) v->op1->constant & 255u)));
-    } else {
-        sc_emit(c, sh4_mov_rr(0, 1));
-        sh4_vir_load(s, v->op1);
-        sc_emit(c, v->opcode == VIR_OP_EQ    ? 0x3100
-                   : v->opcode == VIR_OP_SLT ? 0x3017
-                                             : 0x3016);
     }
-    s->pending_t_block = b->id;
+}
+
+static bool sh4_vir_boolean(const vir_value_t *v)
+{
+    return v && (v->type == VIR_TYPE_I1 || sh4_vir_is_compare(v));
+}
+
+/* Identify a branch-only chain of boolean inversions/extensions. Keep
+ * the original comparison at its SSA definition, so its operands do
+ * not need artificially extended register lifetimes. If the root
+ * comparison also has data users, materialize it with MOVT as well.
+ */
+static void sh4_vir_prepare_t(sh4_vir_state_t *s, const vir_block_t *b)
+{
+    const vir_value_t *v = b->branch_condition;
+    unsigned char skipped[SH4_VIR_MAX_VALUES] = {0};
+    bool invert = false;
+
+    s->t_root = NULL;
+    memset(s->t_skip, 0, sizeof(s->t_skip));
+    if (b->terminator != VIR_TERM_BRANCH || !v || v->block != b)
+        return;
+
+    while (v->block == b && v->uses && !v->uses->next) {
+        const vir_value_t *input = NULL;
+        bool flip = false;
+        if (v->opcode == VIR_OP_ZEXT && sh4_vir_boolean(v->op0)) {
+            input = v->op0;
+        } else if (v->opcode == VIR_OP_EQ || v->opcode == VIR_OP_BITXOR) {
+            const vir_value_t *constant = v->op1;
+            input = v->op0;
+            if (v->op0 && v->op0->opcode == VIR_OP_CONST) {
+                constant = v->op0;
+                input = v->op1;
+            }
+            if (!constant || constant->opcode != VIR_OP_CONST ||
+                constant->constant > 1 || !sh4_vir_boolean(input) ||
+                (v->opcode == VIR_OP_BITXOR && constant->constant != 1))
+                input = NULL;
+            else
+                flip = v->opcode == VIR_OP_BITXOR || constant->constant == 0;
+        }
+        if (!input || input->block != b || input->order >= v->order ||
+            v->id < 0 || v->id >= s->value_count)
+            break;
+        skipped[v->id] = 1;
+        invert ^= flip;
+        v = input;
+    }
+
+    if (!sh4_vir_is_compare(v) || v->block != b)
+        return;
+    for (const vir_value_t *later = v->next; later; later = later->next)
+        if (!skipped[later->id] && !sh4_vir_preserves_t(later))
+            return;
+    for (const vir_effect_t *e = b->effects; e; e = e->next)
+        if (e->order > v->order && !vir_effect_is_load(e->kind) &&
+            !vir_effect_is_store(e->kind))
+            return;
+
+    s->t_root = v;
+    s->t_invert = invert;
+    s->t_materialize = v->uses && v->uses->next;
+    memcpy(s->t_skip, skipped, sizeof(skipped));
+}
+
+static int sh4_vir_value_reg(sh4_vir_state_t *s, const vir_value_t *v)
+{
+    return s->fast_value[v->id];
+}
+
+/* Emit a comparison directly using allocated registers when possible.
+ * Return true if T=1 means the SSA comparison is true. CMP/PZ for x<0
+ * intentionally has reversed polarity, avoiding a second comparison.
+ */
+static bool sh4_vir_emit_compare(sh4_vir_state_t *s, const vir_value_t *v)
+{
+    sh4cc_compiler *c = &s->code;
+    const vir_value_t *lhs = v->op0, *rhs = v->op1;
+    int left = sh4_vir_value_reg(s, lhs);
+    int right = sh4_vir_value_reg(s, rhs);
+
+    if (v->opcode == VIR_OP_SLT) {
+        if (rhs->opcode == VIR_OP_CONST && rhs->constant == 0) {
+            if (!left)
+                sh4_vir_load(s, lhs);
+            sc_emit(c, (uint16_t) (0x4011u | (left << 8))); /* cmp/pz */
+            return false;
+        }
+        if (lhs->opcode == VIR_OP_CONST && lhs->constant == 0) {
+            if (!right)
+                sh4_vir_load(s, rhs);
+            sc_emit(c, (uint16_t) (0x4015u | (right << 8))); /* cmp/pl */
+            return true;
+        }
+    }
+
+    if (v->opcode == VIR_OP_EQ) {
+        if (sh4_vir_inline_constant(lhs)) {
+            const vir_value_t *tmp = lhs;
+            lhs = rhs;
+            rhs = tmp;
+            left = right;
+            right = 0;
+        }
+        if (sh4_vir_inline_constant(rhs)) {
+            if (rhs->constant == 0 && left) {
+                sc_emit(c, (uint16_t) (0x2008u | (left << 8) | (left << 4)));
+            } else {
+                sh4_vir_load(s, lhs);
+                sc_emit(c, (uint16_t) (0x8800u | (rhs->constant & 255u)));
+            }
+            return true;
+        }
+    }
+
+    if (!left && !right) {
+        sh4_vir_load(s, lhs);
+        sc_emit(c, sh4_mov_rr(0, 1));
+        sh4_vir_load(s, rhs);
+        left = 1;
+    } else if (!left) {
+        sh4_vir_load(s, lhs);
+    } else if (!right) {
+        sh4_vir_load(s, rhs);
+    }
+
+    /* CMP/EQ is symmetric. CMP/GT and CMP/HI test Rn > Rm. */
+    uint16_t opcode = v->opcode == VIR_OP_EQ    ? 0x3000u
+                      : v->opcode == VIR_OP_SLT ? 0x3007u
+                                                : 0x3006u;
+    sc_emit(c, (uint16_t) (opcode | (right << 8) | (left << 4)));
     return true;
+}
+
+static void sh4_vir_compare_value(sh4_vir_state_t *s, const vir_value_t *v)
+{
+    bool t_true = sh4_vir_emit_compare(s, v);
+    bool branch_root = s->t_root == v;
+    if (branch_root) {
+        s->pending_t_block = v->block->id;
+        s->pending_t_true = t_true != s->t_invert;
+    }
+    if (!branch_root || s->t_materialize) {
+        sc_emit(&s->code, 0x0029); /* movt r0; T unchanged */
+        if (!t_true)
+            sc_emit(&s->code, 0xca01); /* xor #1,r0; T unchanged */
+        sh4_vir_store_value(s, v->id);
+    }
 }
 
 /* Materialize SSA integer values and spill at each definition. */
@@ -673,8 +831,12 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
         return;
     if (sh4_vir_inline_constant(v))
         return;
-    if (sh4_vir_terminal_compare(s, v))
+    if (s->t_skip[v->id])
         return;
+    if (sh4_vir_is_compare(v)) {
+        sh4_vir_compare_value(s, v);
+        return;
+    }
 
     switch (v->opcode) {
     case VIR_OP_CONST:
@@ -766,9 +928,6 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
     case VIR_OP_SHL:
     case VIR_OP_ASHR:
     case VIR_OP_LSHR:
-    case VIR_OP_EQ:
-    case VIR_OP_SLT:
-    case VIR_OP_ULT:
     case VIR_OP_PTRADD:
         if (sh4_vir_binary_immediate(s, v))
             break;
@@ -813,16 +972,6 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
                 sc_emit(c, 0x600b); /* neg r0,r0 */
             sc_emit(c, v->opcode == VIR_OP_ASHR ? 0x410c : 0x410d);
             sc_emit(c, sh4_mov_rr(1, 0));
-            break;
-        case VIR_OP_ULT:
-            sc_emit(c, 0x3016); /* cmp/hi R1,R0: RHS > LHS unsigned */
-            sc_emit(c, 0x0029); /* movt r0 */
-            break;
-        case VIR_OP_EQ:
-            sc_binary(c, T_EQ);
-            break;
-        case VIR_OP_SLT:
-            sc_binary(c, '<');
             break;
         default:
             break;
@@ -976,6 +1125,7 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
     sh4_vir_pool_boundary(s, false);
     s->block_words[block->id] = c->length;
     s->pending_t_block = -1;
+    sh4_vir_prepare_t(s, block);
 
     /* VIR values and side-effect records share order within one block. */
     while (v || e) {
@@ -1019,13 +1169,36 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
             sc_fail(c, "VIR branch lacks condition or successors");
             return;
         }
+        bool t_true;
         if (s->pending_t_block == block->id) {
-            sc_emit(c, 0x8901); /* BT +1: T=1 skips false BRA+NOP */
-            false_here = sc_bra(c, -1);
+            t_true = s->pending_t_true;
         } else {
-            sh4_vir_load(s, block->branch_condition);
-            false_here = sc_if_false(c);
+            int reg = sh4_vir_value_reg(s, block->branch_condition);
+            if (!reg)
+                sh4_vir_load(s, block->branch_condition);
+            sc_emit(c, (uint16_t) (0x2008u | (reg << 8) | (reg << 4)));
+            t_true = false;
         }
+        uint16_t true_op = t_true ? 0x8900u : 0x8b00u;
+        uint16_t false_op = t_true ? 0x8b00u : 0x8900u;
+        /* A known, argument-free short edge needs no long BRA stub.
+         * All other edges keep the general branch/fixup path.
+         */
+        const vir_edge_t *edges[2] = {block->true_edge, block->false_edge};
+        for (int i = 0; i < 2; i++) {
+            const vir_edge_t *edge = edges[i];
+            int target = s->block_words[edge->to->id];
+            int delta = target - c->length - 2;
+            if (!edge->arg_count && target >= 0 && delta >= -128 &&
+                delta <= 127) {
+                int site = sc_emit(c, i ? false_op : true_op);
+                sh4_vir_patch8(c, site, i ? false_op : true_op, target);
+                sh4_vir_jump(s, edges[1 - i]);
+                return;
+            }
+        }
+        sc_emit(c, (uint16_t) (true_op | 1u));
+        false_here = sc_bra(c, -1);
         sh4_vir_jump(s, block->true_edge);
         sc_patch(c, false_here, c->length);
         sh4_vir_jump(s, block->false_edge);
