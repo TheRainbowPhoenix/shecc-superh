@@ -110,6 +110,24 @@
       "expected": 54,
       "tier": "advanced",
       "require_vir": true
+    },
+    {
+      "name": "switch_dense_table",
+      "expected": 134,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "switch_table_phi",
+      "expected": 97,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "switch_sparse_chain",
+      "expected": 27,
+      "tier": "advanced",
+      "require_vir": true
     }
   ]
 }
