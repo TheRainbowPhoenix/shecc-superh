@@ -1,7 +1,7 @@
 /*
  * EXPERIMENTAL: Run the real shecc C frontend, VIR optimizer and RV32 backend
- * as a SH4 Toybox EDL. Relocation records now cover all allocated SH4
- * absolute references, but full real-firmware loader ABI remains unverified.
+ * as a SH4 Toybox EDL. Relocation records now cover all allocated SH4 absolute
+ * references, but full real-firmware loader ABI remains unverified.
  *
  * Build src/main.c as SH4 with -Dmain=shecc_rv32_main and
  * -DSH4CC_EDL_SMALL_ARENAS; this file supplies the Toybox SHL1 host adapter.
@@ -9,10 +9,10 @@
  * closed if the SHL1 host does not expose a safely separated stack.
  */
 #include <errno.h>
-#include <stdlib.h>
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -82,8 +82,7 @@ static void memory_report(void)
     memory_report_number("stack_used_sampled_bytes",
                          (uint32_t) (stack_top - stack_low_water));
     memory_report_number("loaded_image_bytes",
-                         (uint32_t) (last_image_end -
-                                     (uintptr_t) shl[17]));
+                         (uint32_t) (last_image_end - (uintptr_t) shl[17]));
     memory_report_number("image_headroom_bytes",
                          (uint32_t) (last_arena_end - last_image_end));
 }
@@ -94,8 +93,9 @@ typedef struct HeapBlock {
 } HeapBlock;
 static HeapBlock *heaphead;
 
-/* Stack resides outside the EDL image in Toybox SHL1. Keep a reserve for
- * native compiler recursion, which can grow substantially with C nesting. */
+/* Stack resides outside the EDL image in Toybox SHL1. Keep a reserve for native
+ * compiler recursion, which can grow substantially with C nesting.
+ */
 static int stack_guard_ok(void)
 {
     uintptr_t sp;
@@ -124,8 +124,7 @@ static void *rv_malloc(size_t n)
 {
     if (!n)
         return 0;
-    if (n > sizeof heapspace - sizeof(HeapBlock) ||
-        !stack_guard_ok()) {
+    if (n > sizeof heapspace - sizeof(HeapBlock) || !stack_guard_ok()) {
         heap_alloc_failure++;
         errno = ENOMEM;
         return NULL;
@@ -231,8 +230,9 @@ void exit(int code)
     __builtin_longjmp(sh4cc_jump, 1);
 }
 
-/* Unsupported lowering is a compiler failure, not an infinite emulator
- * loop. Capture newlib abort into the resident EDL return code. */
+/* Unsupported lowering is a compiler failure, not an infinite emulator loop.
+ * Capture newlib abort into the resident EDL return code.
+ */
 void abort(void)
 {
     sh4cc_exit_code = 134;
@@ -249,9 +249,11 @@ static int shim_file_size(const char *name)
     typedef int (*fnt)(const char *);
     return API_FN(SH_SIZE + 1, fnt)(name);
 }
+
 /* No second allocator may carve allocations out of the same buffer as
- * malloc/free: that previously corrupted the intrusive free-list. All
- * supported allocations must use the bounded malloc implementation. */
+ * malloc/free: that previously corrupted the intrusive free-list. All supported
+ * allocations must use the bounded malloc implementation.
+ */
 void *_sbrk(ptrdiff_t increment)
 {
     (void) increment;
@@ -408,18 +410,22 @@ int _unlink(const char *p)
 }
 int edl_main(const uint32_t *api)
 {
-    if (!api || api[0] != 0x45444c31u || api[1] != 1u ||
-        api[2] < 39u * 4u || api[23] != 0x53484c31u ||
-        api[24] != 1u)
+    if (!api || api[0] != 0x45444c31u || api[1] != 1u || api[2] < 39u * 4u ||
+        api[23] != 0x53484c31u || api[24] != 1u)
         return 2;
     shl = api;
+
     /* SHL1 extends EDL1: words 17..20 give arena and native stack bounds.
-     * Protect the stack from this large resident compiler's static image. */
+     * Protect the stack from this large resident compiler's static image.
+     */
     uintptr_t arena_start = (uintptr_t) api[17];
     uintptr_t arena_end = (uintptr_t) api[18];
     uintptr_t stack_start = (uintptr_t) api[19];
     uintptr_t stack_end = (uintptr_t) api[20];
-    /* SH4 ELF linker defines symbol _end; C symbol 'end' gets the ABI '_' prefix. */
+
+    /* SH4 ELF linker defines symbol _end; C symbol 'end' gets the ABI '_'
+     * prefix.
+     */
     extern char end[];
     if (arena_start >= arena_end || stack_start >= stack_end ||
         arena_end - arena_start < 0xf0000u ||

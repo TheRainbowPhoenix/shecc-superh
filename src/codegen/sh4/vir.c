@@ -212,7 +212,7 @@ static void sh4_vir_epilogue(sh4_vir_state_t *s)
         sc_emit(c, (uint16_t) (0x60f6u | (reg << 8))); /* restore bank */
     if (s->save_pr)
         sc_emit(c, 0x4f26); /* lds.l @r15+,pr */
-    sc_emit(c, 0x6ef6); /* mov.l @r15+,r14 */
+    sc_emit(c, 0x6ef6);     /* mov.l @r15+,r14 */
     sc_emit(c, sh4_rts());
     sc_emit(c, sh4_nop());
 }
@@ -408,21 +408,21 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
         sc_const(c, (uint32_t) v->constant);
         break;
     case VIR_OP_GLOBAL_ADDR: {
-        if (!v->addr || v->addr->kind != VIR_ADDRESS_GLOBAL ||
-            !v->addr->name ||
+        if (!v->addr || v->addr->kind != VIR_ADDRESS_GLOBAL || !v->addr->name ||
             s->global_count >= SH4_VIR_MAX_GLOBAL_FIXUPS) {
             sc_fail(c, "SH4 global address lacks metadata or fixup capacity");
             return;
         }
         int offset = vir_frontend_global_offset(v->addr->name, NULL);
-        if (offset < 0 || (unsigned) offset + v->addr->size >
-            c->global_bytes) {
+        if (offset < 0 || (unsigned) offset + v->addr->size > c->global_bytes) {
             sc_fail(c, "SH4 global address outside allocated image");
             return;
         }
+
         /* MOVA computes a relocatable PC base using only local SH4 code.
          * Materialize a link-time relative displacement, rather than an
-         * absolute pointer requiring a separate ELF relocation entry. */
+         * absolute pointer requiring a separate ELF relocation entry.
+         */
         int site = sc_emit(c, 0xc700); /* mova @(0,PC),r0 */
         sc_emit(c, sh4_mov_rr(0, 1));
         sc_emit(c, sh4_mov_imm8(0, 0));
@@ -442,8 +442,7 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
             return;
         }
         int slot = (int) v->addr->slot;
-        if (slot < 0 || slot >= SH4_VIR_MAX_VALUES ||
-            s->root_slots[slot] < 0) {
+        if (slot < 0 || slot >= SH4_VIR_MAX_VALUES || s->root_slots[slot] < 0) {
             sc_fail(c, "missing allocated SH4 stack object");
             return;
         }
@@ -617,9 +616,8 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
             return;
         }
     } else if (effect->kind == VIR_EFFECT_CALL) {
-        if (!effect->callee || effect->callee_value ||
-            effect->arg_count < 0 || effect->arg_count > 4 ||
-            s->call_count >= SH4_VIR_MAX_CALLS ||
+        if (!effect->callee || effect->callee_value || effect->arg_count < 0 ||
+            effect->arg_count > 4 || s->call_count >= SH4_VIR_MAX_CALLS ||
             (effect->signature && effect->signature->is_variadic)) {
             sc_fail(c, "SH4 needs direct calls with <=4 scalar arguments");
             return;
@@ -634,7 +632,7 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
             sc_emit(c, sh4_mov_rr(0, 4 + i));
         }
         int site = sc_emit(c, 0xb000); /* bsr callee */
-        sc_emit(c, sh4_nop()); /* delay slot */
+        sc_emit(c, sh4_nop());         /* delay slot */
         s->callfix[s->call_count].site = site;
         s->callfix[s->call_count++].callee = effect->callee;
         if (effect->result)
@@ -746,8 +744,9 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
     }
 }
 
-/* Each function owns its frame, phi-copies, and local branch fixups,
- * while sharing the final SH4 word stream with the other direct callees. */
+/* Each function owns its frame, phi-copies, and local branch fixups, while
+ * sharing the final SH4 word stream with the other direct callees.
+ */
 static int sh4_vir_emit_one(sh4_vir_state_t *s,
                             const vir_function_t *graph,
                             const vir_call_signature_t *signature,
@@ -792,8 +791,10 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
             int slot = (int) v->addr->slot;
             if (s->root_slots[slot] >= 0)
                 continue;
-            /* VIR root size is in bytes. Stack storage must not alias the
-             * next local: a one-word-per-array-root slot is incorrect. */
+
+            /* VIR root size is in bytes. Stack storage must not alias the next
+             * local: a one-word-per-array-root slot is incorrect.
+             */
             unsigned int bytes = v->addr->size;
             unsigned int alignment = v->addr->alignment;
             if (!bytes)
@@ -806,8 +807,8 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
                 return -1;
             }
             int align_slots = (int) alignment / 4;
-            next_local_slot = (next_local_slot + align_slots - 1) &
-                              -align_slots;
+            next_local_slot =
+                (next_local_slot + align_slots - 1) & -align_slots;
             s->root_slots[slot] = next_local_slot;
             next_local_slot += (int) ((bytes + 3) / 4);
             if (next_local_slot * 4 > SH4_VIR_MAX_FRAME) {
@@ -837,8 +838,7 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
 
     sh4_vir_prologue(s);
     int k = 0;
-    for (const vir_value_t *p = graph->blocks->params; p;
-         p = p->param_next) {
+    for (const vir_value_t *p = graph->blocks->params; p; p = p->param_next) {
         if (k >= signature->param_count || p->id >= s->value_count) {
             *error = "SH4 malformed entry function argument";
             return -1;
@@ -874,9 +874,10 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
     return 0;
 }
 
-/* Enumerate the entire directly-reachable call graph, then emit functions
- * into the same position-independent .text. No runtime dynamic linker and
- * no absolute function pointers are necessary for these direct calls. */
+/* Enumerate the entire directly-reachable call graph, then emit functions into
+ * the same position-independent .text. No runtime dynamic linker and no
+ * absolute function pointers are necessary for these direct calls.
+ */
 static int sh4_vir_compile(const vir_function_t *graph,
                            const vir_call_signature_t *signature,
                            const char *command,
@@ -897,8 +898,8 @@ static int sh4_vir_compile(const vir_function_t *graph,
             *error = "SH4 global data exceeds output image capacity";
             return -1;
         }
-        s->code.global_bytes = (unsigned int)
-            ((GLOBAL_FUNC->stack_size + 3) & -4);
+        s->code.global_bytes =
+            (unsigned int) ((GLOBAL_FUNC->stack_size + 3) & -4);
     }
     s->functions[0].name = "main";
     s->functions[0].graph = graph;
@@ -923,14 +924,16 @@ static int sh4_vir_compile(const vir_function_t *graph,
         s->functions[s->function_count].graph = init_graph;
         s->functions[s->function_count].signature = init_signature;
         s->function_count++;
-        /* Entry must initialize .data before entering main, without
-         * overwriting Toybox's external return PR. Every function has
-         * its own PR-preserving prologue if it makes nested calls. */
-        sc_emit(&s->code, 0x4f22); /* sts.l pr,@-r15 */
+
+        /* Entry must initialize .data before entering main, without overwriting
+         * Toybox's external return PR. Every function has its own PR-preserving
+         * prologue if it makes nested calls.
+         */
+        sc_emit(&s->code, 0x4f22);             /* sts.l pr,@-r15 */
         init_call = sc_emit(&s->code, 0xb000); /* bsr init */
-        sc_emit(&s->code, sh4_nop()); /* delay slot */
-        sc_emit(&s->code, 0x4f26); /* lds.l @r15+,pr */
-        init_jump = sc_bra(&s->code, -1); /* bra main, delay NOP */
+        sc_emit(&s->code, sh4_nop());          /* delay slot */
+        sc_emit(&s->code, 0x4f26);             /* lds.l @r15+,pr */
+        init_jump = sc_bra(&s->code, -1);      /* bra main, delay NOP */
     }
     for (int i = 0; i < s->function_count; i++) {
         for (const vir_block_t *b = s->functions[i].graph->blocks; b;
@@ -957,8 +960,7 @@ static int sh4_vir_compile(const vir_function_t *graph,
                     *error = "SH4 external function has no definition";
                     return -1;
                 }
-                sh4_vir_function_t *callee =
-                    &s->functions[s->function_count++];
+                sh4_vir_function_t *callee = &s->functions[s->function_count++];
                 callee->name = e->callee;
                 callee->graph = vir_frontend_function(func);
                 callee->signature = vir_frontend_signature(func);
@@ -982,8 +984,7 @@ static int sh4_vir_compile(const vir_function_t *graph,
             *error = "SH4 global initializer branch exceeds BSR reach";
             return -1;
         }
-        s->code.words[init_call] =
-            (uint16_t) (0xb000 | (delta & 4095));
+        s->code.words[init_call] = (uint16_t) (0xb000 | (delta & 4095));
         sc_patch(&s->code, init_jump, s->functions[0].code_word);
     }
     for (int i = 0; i < s->call_count; i++) {
@@ -1001,9 +1002,11 @@ static int sh4_vir_compile(const vir_function_t *graph,
         s->code.words[s->callfix[i].site] =
             (uint16_t) (0xb000 | (delta & 4095));
     }
-    /* The zero-initialized global region immediately follows the aligned
-     * code stream. Resolve each MOVA-relative delta after all callees
-     * have been emitted, preserving independent EDL runtime rebasing. */
+
+    /* The zero-initialized global region immediately follows the aligned code
+     * stream. Resolve each MOVA-relative delta after all callees have been
+     * emitted, preserving independent EDL runtime rebasing.
+     */
     for (int i = 0; i < s->global_count; i++) {
         int site = s->globalfix[i].site;
         int target = (int) sc_align4((size_t) s->code.length * 2) +

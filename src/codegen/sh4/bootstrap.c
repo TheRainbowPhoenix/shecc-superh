@@ -715,8 +715,7 @@ static int sc_build_elf(sh4cc_compiler *c,
     sc_image w = {output, capacity, 256, NULL};
     size_t code_bytes = (size_t) c->length * 2;
     size_t text_size = sc_align4(code_bytes) + c->global_bytes + 4;
-    if (c->global_bytes > SH4CC_IMAGE_LIMIT ||
-        c->global_bytes % 4 != 0) {
+    if (c->global_bytes > SH4CC_IMAGE_LIMIT || c->global_bytes % 4 != 0) {
         *error = "SH4 global data region exceeds capacity/alignment";
         return -1;
     }
@@ -807,9 +806,8 @@ static int sc_build_elf(sh4cc_compiler *c,
     sc_u32(output, 80, 0x100);
 #define SC_SNAME(value) sc_name_offset(names, sizeof(names), (value))
     sc_section(&w, (int) sht + 40 * 1, SC_SNAME(".text"), 1,
-               c->global_bytes ? 7 : 6,
-               SH4CC_IMAGE_BASE, (uint32_t) text, (uint32_t) text_size, 0, 0, 2,
-               0);
+               c->global_bytes ? 7 : 6, SH4CC_IMAGE_BASE, (uint32_t) text,
+               (uint32_t) text_size, 0, 0, 2, 0);
     sc_section(&w, (int) sht + 40 * 2, SC_SNAME(".edl.reloc"), 1, 0, 0,
                (uint32_t) reloc, 12, 0, 0, 4, 0);
     sc_section(&w, (int) sht + 40 * 3, SC_SNAME(".edl.meta"), 1, 0, 0,

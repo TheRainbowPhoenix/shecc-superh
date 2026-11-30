@@ -564,8 +564,10 @@ int main(int argc, char *argv[])
             length++;
         }
         command[length] = 0;
-        /* Globals must have concrete offsets before VIR GLOBAL_ADDR is
-         * selected into PC-relative SH4 EDL addresses. */
+
+        /* Globals must have concrete offsets before VIR GLOBAL_ADDR is selected
+         * into PC-relative SH4 EDL addresses.
+         */
         vir_frontend_layout_globals();
         vir_function_t *global_graph =
             (vir_function_t *) vir_frontend_function(GLOBAL_FUNC);
