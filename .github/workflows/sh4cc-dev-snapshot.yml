@@ -1,0 +1,28 @@
+name: SH4CC development source snapshot
+on:
+  push:
+    branches: [sh4cc]
+    paths:
+      - .github/workflows/sh4cc-dev-snapshot.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export-source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: sh4cc
+      - name: Prepare exact working tree, excluding .git
+        run: |
+          mkdir -p artifacts
+          tar -czf artifacts/shecc-sh4cc-snapshot.tar.gz --exclude=.git \
+            --exclude=artifacts --exclude=out --exclude=build \
+            -C . .
+          du -h artifacts/shecc-sh4cc-snapshot.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shecc-sh4cc-local-development-source
+          path: artifacts/shecc-sh4cc-snapshot.tar.gz
+          compression-level: 0
