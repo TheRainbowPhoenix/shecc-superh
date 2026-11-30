@@ -57,6 +57,8 @@ typedef struct {
     int fixup_count;
     int save_pr;
     int pending_t_block; /* A terminal VIR comparison already sets SH4 T. */
+    int save_r13; /* Block-local SSA allocator uses preserved R13. */
+    unsigned char fast_value[SH4_VIR_MAX_VALUES];
     sh4_vir_function_t functions[SH4_VIR_MAX_FUNCS];
     int function_count;
     sh4_vir_callfix_t callfix[SH4_VIR_MAX_CALLS];
@@ -188,6 +190,10 @@ static void sh4_vir_load(sh4_vir_state_t *s, const vir_value_t *value)
         sh4_vir_const(s, (uint32_t) value->constant);
         return;
     }
+    if (s->fast_value[value->id]) {
+        sc_emit(&s->code, sh4_mov_rr(13, 0));
+        return;
+    }
     sh4_vir_load_slot(s, value->id);
 }
 
@@ -199,6 +205,8 @@ static void sh4_vir_prologue(sh4_vir_state_t *s)
     sc_emit(c, 0x2fe6); /* mov.l r14,@-r15 */
     if (s->save_pr)
         sc_emit(c, 0x4f22); /* sts.l pr,@-r15 */
+    if (s->save_r13)
+        sc_emit(c, 0x2fd6); /* mov.l r13,@-r15 */
     for (int reg = 8; reg < 8 + s->bank_count; reg++)
         sc_emit(c, (uint16_t) (0x2f06u | (reg << 4))); /* save bank */
     while (size > 0) {
@@ -240,6 +248,8 @@ static void sh4_vir_epilogue(sh4_vir_state_t *s)
     }
     for (int reg = 7 + s->bank_count; reg >= 8; reg--)
         sc_emit(c, (uint16_t) (0x60f6u | (reg << 8))); /* restore bank */
+    if (s->save_r13)
+        sc_emit(c, 0x6df6); /* mov.l @r15+,r13 */
     if (s->save_pr)
         sc_emit(c, 0x4f26); /* lds.l @r15+,pr */
     /* RTS computes the return address from PR before executing its delay
@@ -691,7 +701,10 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
         sc_fail(c, "VIR operation not implemented for SH4");
         return;
     }
-    sh4_vir_store_slot(s, v->id);
+    if (s->fast_value[v->id])
+        sc_emit(c, sh4_mov_rr(0, 13));
+    else
+        sh4_vir_store_slot(s, v->id);
 }
 
 static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
@@ -880,6 +893,56 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
     }
 }
 
+/* Conservative SSA live-interval allocation using one preserved register.
+ *
+ * The already-allocated R8-R12 frame banks give single-instruction access
+ * to the first 96 SSA values. R13 is profitably used only for SSA values
+ * outside those banks, where each access otherwise needs address arithmetic.
+ * A value is eligible only if all its uses are in its defining basic block,
+ * strictly after its definition, and no earlier R13 live interval overlaps.
+ * The VIR use-def links include memory effects and branch/return uses.
+ *
+ * This is real use/def interval analysis, but *not* a complete multi-register
+ * allocator. In particular, block parameters/phi copies, values crossing
+ * edges, call results and values with cheap banked loads remain stack-bound.
+ * R13 is callee-saved once per function, including recursive calls.
+ */
+static void sh4_vir_allocate_local_values(sh4_vir_state_t *s,
+                                           const vir_function_t *graph)
+{
+    memset(s->fast_value, 0, sizeof(s->fast_value));
+    s->save_r13 = 0;
+    for (const vir_block_t *b = graph->blocks; b; b = b->next) {
+        int live_until = -1;
+        for (const vir_value_t *v = b->head; v; v = v->next) {
+            if (v->id < 16 * (s->bank_count + 1) ||
+                v->id >= s->value_count ||
+                v->order <= live_until || v->is_block_param ||
+                v->opcode == VIR_OP_CONST || v->opcode == VIR_OP_LOAD ||
+                v->opcode == VIR_OP_CALL || v->opcode == VIR_OP_PARAM)
+                continue;
+            int last = -1, uses = 0;
+            bool local_only = true;
+            for (const vir_use_t *use = v->uses; use; use = use->next) {
+                if (use->kind == VIR_USE_EDGE ||
+                    vir_use_block(use) != b ||
+                    vir_use_order(use) <= v->order) {
+                    local_only = false;
+                    break;
+                }
+                if (vir_use_order(use) > last)
+                    last = vir_use_order(use);
+                uses++;
+            }
+            if (local_only && uses >= 2) {
+                s->fast_value[v->id] = 1;
+                live_until = last;
+                s->save_r13 = 1;
+            }
+        }
+    }
+}
+
 /* Each function owns its frame, phi-copies, and local branch fixups, while
  * sharing the final SH4 word stream with the other direct callees.
  */
@@ -972,6 +1035,7 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
     }
 
 
+    sh4_vir_allocate_local_values(s, graph);
     sh4_vir_prologue(s);
     int k = 0;
     for (const vir_value_t *p = graph->blocks->params; p; p = p->param_next) {
