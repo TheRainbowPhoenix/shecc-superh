@@ -39,6 +39,11 @@ def main():
     from ruk.jcore.edl_hle import EDLServices
     from run_edl import run
 
+    class Shifted(EXWord):
+        """Relocate the SAME EDL to a different SH4 arena in the same RAM."""
+        arena_start = 0x8c700000
+        arena_end = 0x8c7f0000
+
     class Writable(EDLServices):
         """Only the missing Toybox file_write HLE service, sandboxed."""
         def invoke(self, name):
@@ -113,10 +118,38 @@ def main():
                 }
                 results.append(record)
                 print(json.dumps(record), flush=True)
+                if name == "constant" and mode == "O2":
+                    # A second real CPU execution must work WITHOUT
+                    # recompiling, relinking or modifying the compiler EDL.
+                    moved_file = directory / "relocated-output-rv32.elf"
+                    relocated = Shifted()
+                    relocated_output = io.StringIO()
+                    alt = Writable(relocated, directory, compiler,
+                                   script="shecc-rv",
+                                   args=(src.name, moved_file.name),
+                                   output=relocated_output)
+                    alt_symbols = run_edl(relocated, compiler, alt)
+                    alt_rc, alt_steps, _ = run(
+                        relocated, alt, alt_symbols, max_steps=3200000)
+                    if alt_rc != 0 or not moved_file.is_file() or (
+                            moved_file.read_bytes() != expected):
+                        raise AssertionError(
+                            "Same compiler EDL failed at 0x8c700000: " +
+                            relocated_output.getvalue())
+                    results.append({
+                        "case": name, "optimizer": mode,
+                        "status": "PASS-RELOCATED",
+                        "load_base": "0x8c700000",
+                        "sh4_compile_steps": alt_steps,
+                        "elf_bytes": len(expected),
+                        "equal_to_host": True
+                    })
+                    print("PASS relocatable same RV32 compiler EDL "
+                          "at default and 0x8c700000", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(results, indent=2) + "\n")
-    if len(results) != len(CASES)*len(MODES):
-        raise AssertionError("Missing mode or case")
+    if len(results) != len(CASES)*len(MODES)+1:
+        raise AssertionError("Missing mode or relocated-base test")
     print("PASS full original shecc VIR+RV32 pipeline on native SH4 RuK",
           len(results), "byte-identical ELF output checks", flush=True)
 
