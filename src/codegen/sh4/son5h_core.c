@@ -48,6 +48,12 @@ void exit(int c);
 #define NRELOC 3000
 #endif
 
+/* ========================================================================
+ * Compiler data model: a small typed AST with symbols and separate arenas.
+ * Type.kind describes scalar, pointer, array and struct types. Symbol.reg is
+ * 0 for a stack-resident local or r8..r12 for a selected hot local.
+ * Node.op is an N* expression or S* statement kind (see enums below).
+ * ======================================================================== */
 enum { TVOID, TCHAR, TSHORT, TINT, TPTR, TARR, TSTRUCT };
 struct Type {
     int kind;
@@ -131,6 +137,10 @@ enum {
 };
 enum { KEOF, KNUM, KID, KSTR, KPUNCT };
 
+/* Fixed-capacity arenas allow the resident Toybox compiler to avoid malloc.
+ * The SH4CC_ADVANCED limits cap memory inside the ~960 KiB EDL arena.
+ * AST nodes, symbols and types are reset for each independent compilation.
+ */
 char src[SRCMAX];
 char pool[POOL];
 int npool;
@@ -233,12 +243,12 @@ int tuns;
 char *mname[500];
 char *mbody[500];
 int nmac;
-int isid(int c)
+int is_identifier_char(int c)
 {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
            (c >= '0' && c <= '9');
 }
-int findmac(char *s)
+int find_macro(char *s)
 {
     int i;
     for (i = nmac - 1; i >= 0; i--)
@@ -246,21 +256,21 @@ int findmac(char *s)
             return i;
     return -1;
 }
-void word(char *out)
+void read_directive_word(char *out)
 {
     int n = 0;
     while (*p == ' ' || *p == '\t')
         p++;
-    while (isid(*p) && n < 255)
+    while (is_identifier_char(*p) && n < 255)
         out[n++] = *p++;
     out[n] = 0;
 }
-void skipline(void)
+void skip_directive_line(void)
 {
     while (*p && *p != '\n')
         p++;
 }
-void skipcond(int stopelse)
+void skip_conditional_block(int stopelse)
 {
     int lvl = 0;
     char w[256];
@@ -272,7 +282,7 @@ void skipcond(int stopelse)
                 p++;
             if (*p == '#') {
                 p++;
-                word(w);
+                read_directive_word(w);
                 if (seq(w, "ifdef") || seq(w, "ifndef"))
                     lvl++;
                 else if (seq(w, "endif")) {
@@ -286,14 +296,14 @@ void skipcond(int stopelse)
             p++;
     }
 }
-void directive(void)
+void handle_preprocessor_directive(void)
 {
     char w[256];
     int n;
     char *s;
-    word(w);
+    read_directive_word(w);
     if (seq(w, "define")) {
-        word(w);
+        read_directive_word(w);
         if (*p == '(')
             error("function-like macros unsupported");
         if (nmac >= 500)
@@ -305,16 +315,16 @@ void directive(void)
         mbody[nmac++] = intern(s, p - s);
     } else if (seq(w, "ifdef") || seq(w, "ifndef")) {
         n = w[2] == 'n';
-        word(w);
-        if ((findmac(w) >= 0) == n)
-            skipcond(1);
+        read_directive_word(w);
+        if ((find_macro(w) >= 0) == n)
+            skip_conditional_block(1);
     } else if (seq(w, "else"))
-        skipcond(0);
+        skip_conditional_block(0);
     else if (!seq(w, "endif") && !seq(w, "include"))
         error("unknown directive");
-    skipline();
+    skip_directive_line();
 }
-int escape(void)
+int parse_escape_sequence(void)
 {
     int c = *p++;
     if (c != '\\')
@@ -331,7 +341,7 @@ int escape(void)
     return c;
 }
 char *puncts[24];
-void next(void)
+void lex_next_token(void)
 {
     int c;
     int i;
@@ -359,7 +369,7 @@ void next(void)
             continue;
         }
         if (c == '/' && p[1] == '/') {
-            skipline();
+            skip_directive_line();
             continue;
         }
         if (c == '/' && p[1] == '*') {
@@ -375,7 +385,7 @@ void next(void)
         }
         if (c == '#') {
             p++;
-            directive();
+            handle_preprocessor_directive();
             continue;
         }
         break;
@@ -417,17 +427,17 @@ void next(void)
         tstr[0] = 0;
         return;
     }
-    if (isid(c)) {
-        while (isid(*p) && tlen < 255)
+    if (is_identifier_char(c)) {
+        while (is_identifier_char(*p) && tlen < 255)
             tstr[tlen++] = *p++;
         tstr[tlen] = 0;
-        m = findmac(tstr);
+        m = find_macro(tstr);
         if (m >= 0) {
             if (depth >= 31)
                 error("macro recursion");
             stack[depth++] = p;
             p = mbody[m];
-            next();
+            lex_next_token();
             return;
         }
         tk = KID;
@@ -435,7 +445,7 @@ void next(void)
     }
     if (c == '\'') {
         p++;
-        tval = escape();
+        tval = parse_escape_sequence();
         p++;
         tk = KNUM;
         tuns = 0;
@@ -447,7 +457,7 @@ void next(void)
         while (*p && *p != '"') {
             if (tlen >= 4095)
                 error("string too long");
-            tstr[tlen++] = escape();
+            tstr[tlen++] = parse_escape_sequence();
         }
         p++;
         tstr[tlen] = 0;
@@ -470,21 +480,21 @@ void next(void)
     tstr[0] = *p++;
     tstr[1] = 0;
 }
-int is(char *s)
+int token_is(char *s)
 {
     return (tk == KPUNCT || tk == KID) && seq(tstr, s);
 }
-int eat(char *s)
+int accept_token(char *s)
 {
-    if (is(s)) {
-        next();
+    if (token_is(s)) {
+        lex_next_token();
         return 1;
     }
     return 0;
 }
-void expect(char *s)
+void expect_token(char *s)
 {
-    if (!eat(s)) {
+    if (!accept_token(s)) {
         msg("expected ");
         msg(s);
         msg(" got ");
@@ -557,10 +567,10 @@ int istype(void)
     struct Sym *s;
     if (tk != KID)
         return 0;
-    if (is("int") || is("char") || is("void") || is("short") || is("long") ||
-        is("unsigned") || is("signed") || is("struct") || is("enum") ||
-        is("const") || is("static") || is("extern") || is("volatile") ||
-        is("typedef"))
+    if (token_is("int") || token_is("char") || token_is("void") || token_is("short") || token_is("long") ||
+        token_is("unsigned") || token_is("signed") || token_is("struct") || token_is("enum") ||
+        token_is("const") || token_is("static") || token_is("extern") || token_is("volatile") ||
+        token_is("typedef"))
         return 1;
     s = find(tstr);
     return s && s->kind == STYPEDEF;
@@ -578,10 +588,10 @@ struct Type *basetype(void)
     struct Sym *s;
     struct Type *t;
     char name[256];
-    while (eat("const") || eat("static") || eat("extern") || eat("volatile") ||
-           eat("signed"))
+    while (accept_token("const") || accept_token("static") || accept_token("extern") || accept_token("volatile") ||
+           accept_token("signed"))
         ;
-    if (eat("struct")) {
+    if (accept_token("struct")) {
         s = 0;
         name[0] = 0;
         if (tk == KID) {
@@ -589,7 +599,7 @@ struct Type *basetype(void)
             for (i = 0; i <= tlen; i++)
                 name[i] = tstr[i];
             s = lookin(tags, name);
-            next();
+            lex_next_token();
         }
         if (!s) {
             s = newsym(name, STAG, newtype(TSTRUCT, 0, 0));
@@ -597,11 +607,11 @@ struct Type *basetype(void)
             tags = s;
         }
         t = s->ty;
-        if (eat("{")) {
+        if (accept_token("{")) {
             struct Sym *last = 0;
             int off = 0;
             t->align = 1;
-            while (!eat("}")) {
+            while (!accept_token("}")) {
                 struct Type *b = basetype();
                 do {
                     char mn[256];
@@ -617,25 +627,25 @@ struct Type *basetype(void)
                     else
                         t->members = m;
                     last = m;
-                } while (eat(","));
-                expect(";");
+                } while (accept_token(","));
+                expect_token(";");
             }
             t->size = roundup(off, t->align);
         }
         return t;
     }
-    if (eat("enum")) {
+    if (accept_token("enum")) {
         if (tk == KID)
-            next();
-        if (eat("{")) {
+            lex_next_token();
+        if (accept_token("{")) {
             v = 0;
-            while (!eat("}")) {
+            while (!accept_token("}")) {
                 s = addglobal(tstr, SENUM, tint);
-                next();
-                if (eat("="))
+                lex_next_token();
+                if (accept_token("="))
                     v = constexpr_();
                 s->val = v++;
-                eat(",");
+                accept_token(",");
             }
         }
         return tint;
@@ -643,23 +653,23 @@ struct Type *basetype(void)
     if (tk == KID) {
         s = find(tstr);
         if (s && s->kind == STYPEDEF) {
-            next();
+            lex_next_token();
             return s->ty;
         }
     }
     for (;;) {
-        if (eat("unsigned"))
+        if (accept_token("unsigned"))
             uns = 1;
-        else if (eat("char"))
+        else if (accept_token("char"))
             kind = TCHAR;
-        else if (eat("short"))
+        else if (accept_token("short"))
             kind = TSHORT;
-        else if (eat("void"))
+        else if (accept_token("void"))
             kind = TVOID;
-        else if (eat("long")) {
-            if (is("long"))
+        else if (accept_token("long")) {
+            if (token_is("long"))
                 error("long long unsupported");
-        } else if (!eat("int") && !eat("const") && !eat("signed"))
+        } else if (!accept_token("int") && !accept_token("const") && !accept_token("signed"))
             break;
     }
     if (kind == TVOID)
@@ -676,12 +686,12 @@ struct Type *arraysuffix(struct Type *t)
 {
     int n;
     struct Type *a;
-    if (!eat("["))
+    if (!accept_token("["))
         return t;
     n = 0;
-    if (!is("]"))
+    if (!token_is("]"))
         n = constexpr_();
-    expect("]");
+    expect_token("]");
     t = arraysuffix(t);
     a = newtype(TARR, n * t->size, t);
     a->align = t->align;
@@ -690,16 +700,16 @@ struct Type *arraysuffix(struct Type *t)
 struct Type *declarator(struct Type *t, char *name)
 {
     int i;
-    while (eat("*")) {
+    while (accept_token("*")) {
         t = ptrto(t);
-        while (eat("const") || eat("volatile"))
+        while (accept_token("const") || accept_token("volatile"))
             ;
     }
     name[0] = 0;
     if (tk == KID) {
         for (i = 0; i <= tlen; i++)
             name[i] = tstr[i];
-        next();
+        lex_next_token();
     }
     return arraysuffix(t);
 }
@@ -731,7 +741,7 @@ int isuns(struct Type *t)
 {
     return isptr(t) || (t->uns && t->size == 4);
 }
-int fold(int op, int a, int b, int u)
+int fold_constant_operation(int op, int a, int b, int u)
 {
     unsigned x = a;
     unsigned y = b;
@@ -785,7 +795,7 @@ struct Node *binary(int op, struct Node *a, struct Node *b)
         u = isuns(a->ty);
     if (a->op == NNUM && b->op == NNUM &&
         !((op == NDIV || op == NMOD) && !b->val)) {
-        n = num(fold(op, a->val, b->val, u));
+        n = num(fold_constant_operation(op, a->val, b->val, u));
         if (u && op < NEQ)
             n->ty = tuint;
         return n;
@@ -856,24 +866,24 @@ struct Node *postfix(struct Node *n)
 {
     struct Node *m;
     for (;;) {
-        if (eat("[")) {
+        if (accept_token("[")) {
             m = expr();
-            expect("]");
+            expect_token("]");
             n = deref(addsub(NADD, n, m));
-        } else if (eat(".")) {
+        } else if (accept_token(".")) {
             n = member(n, tstr);
-            next();
-        } else if (eat("->")) {
+            lex_next_token();
+        } else if (accept_token("->")) {
             n = member(deref(n), tstr);
-            next();
-        } else if (is("++") || is("--")) {
+            lex_next_token();
+        } else if (token_is("++") || token_is("--")) {
             m = node(NPOSTINC, n, 0);
-            m->val = is("++") ? 1 : -1;
+            m->val = token_is("++") ? 1 : -1;
             if (isptr(n->ty))
                 m->val *= n->ty->base->size;
             m->ty = n->ty;
             n = m;
-            next();
+            lex_next_token();
         } else
             return n;
     }
@@ -884,16 +894,16 @@ struct Node *primary(void)
     struct Sym *s;
     int i;
     char name[256];
-    if (eat("(")) {
+    if (accept_token("(")) {
         n = expr();
-        expect(")");
+        expect_token(")");
         return n;
     }
     if (tk == KNUM) {
         n = num(tval);
         if (tuns)
             n->ty = tuint;
-        next();
+        lex_next_token();
         return n;
     }
     if (tk == KSTR) {
@@ -903,7 +913,7 @@ struct Node *primary(void)
                 error("data full");
             for (i = 0; i < tlen; i++)
                 data[ndata++] = tstr[i];
-            next();
+            lex_next_token();
         }
         data[ndata++] = 0;
         n = node(NSTR, 0, 0);
@@ -916,9 +926,9 @@ struct Node *primary(void)
         error("expression expected");
     for (i = 0; i <= tlen; i++)
         name[i] = tstr[i];
-    next();
+    lex_next_token();
     s = find(name);
-    if (eat("(")) {
+    if (accept_token("(")) {
         struct Node *last = 0;
         if (!s)
             s = addglobal(name, SFUNC, tint);
@@ -927,7 +937,7 @@ struct Node *primary(void)
         n = node(NCALL, 0, 0);
         n->sym = s;
         n->ty = s->ty;
-        while (!eat(")")) {
+        while (!accept_token(")")) {
             struct Node *a = node(NCAST, assign(), 0);
             a->ty = a->a->ty;
             if (last)
@@ -936,7 +946,7 @@ struct Node *primary(void)
                 n->a = a;
             last = a;
             n->val++;
-            eat(",");
+            accept_token(",");
         }
         return n;
     }
@@ -958,7 +968,7 @@ struct Node *unary(void)
     struct Node *a;
     struct Type *t;
     char name[256];
-    if (eat("-")) {
+    if (accept_token("-")) {
         a = unary();
         if (a->op == NNUM)
             return num(-a->val);
@@ -968,11 +978,11 @@ struct Node *unary(void)
             n->ty = tint;
         return n;
     }
-    if (eat("+"))
+    if (accept_token("+"))
         return unary();
-    if (eat("!"))
+    if (accept_token("!"))
         return node(NNOT, unary(), 0);
-    if (eat("~")) {
+    if (accept_token("~")) {
         a = unary();
         if (a->op == NNUM)
             return num(~a->val);
@@ -981,9 +991,9 @@ struct Node *unary(void)
             n->ty = tuint;
         return n;
     }
-    if (eat("*"))
+    if (accept_token("*"))
         return deref(unary());
-    if (eat("&")) {
+    if (accept_token("&")) {
         a = unary();
         if (a->op == NVAR)
             a->sym->addr = 1;
@@ -991,40 +1001,40 @@ struct Node *unary(void)
         n->ty = ptrto(a->ty);
         return n;
     }
-    if (is("++") || is("--")) {
-        int op = is("++") ? NADD : NSUB;
-        next();
+    if (token_is("++") || token_is("--")) {
+        int op = token_is("++") ? NADD : NSUB;
+        lex_next_token();
         a = unary();
         n = node(NOPASSIGN, a, num(isptr(a->ty) ? a->ty->base->size : 1));
         n->val = op;
         n->ty = a->ty;
         return n;
     }
-    if (eat("sizeof")) {
-        if (eat("(")) {
+    if (accept_token("sizeof")) {
+        if (accept_token("(")) {
             if (istype()) {
                 t = declarator(basetype(), name);
-                expect(")");
+                expect_token(")");
                 return num(t->size);
             }
             a = expr();
-            expect(")");
+            expect_token(")");
             a = postfix(a);
             return num(a->ty->size);
         }
         a = unary();
         return num(a->ty->size);
     }
-    if (eat("(")) {
+    if (accept_token("(")) {
         if (istype()) {
             t = declarator(basetype(), name);
-            expect(")");
+            expect_token(")");
             n = node(NCAST, unary(), 0);
             n->ty = t;
             return n;
         }
         n = expr();
-        expect(")");
+        expect_token(")");
         return postfix(n);
     }
     return postfix(primary());
@@ -1033,25 +1043,25 @@ int level(void)
 {
     if (tk != KPUNCT)
         return 0;
-    if (is("*") || is("/") || is("%"))
+    if (token_is("*") || token_is("/") || token_is("%"))
         return 10;
-    if (is("+") || is("-"))
+    if (token_is("+") || token_is("-"))
         return 9;
-    if (is("<<") || is(">>"))
+    if (token_is("<<") || token_is(">>"))
         return 8;
-    if (is("<") || is("<=") || is(">") || is(">="))
+    if (token_is("<") || token_is("<=") || token_is(">") || token_is(">="))
         return 7;
-    if (is("==") || is("!="))
+    if (token_is("==") || token_is("!="))
         return 6;
-    if (is("&"))
+    if (token_is("&"))
         return 5;
-    if (is("^"))
+    if (token_is("^"))
         return 4;
-    if (is("|"))
+    if (token_is("|"))
         return 3;
-    if (is("&&"))
+    if (token_is("&&"))
         return 2;
-    if (is("||"))
+    if (token_is("||"))
         return 1;
     return 0;
 }
@@ -1095,7 +1105,7 @@ struct Node *climb(int min)
             return n;
         op = binop(tstr);
         gt = tstr[0] == '>' && tstr[1] != '>';
-        next();
+        lex_next_token();
         r = climb(l + 1);
         if (op == NLAND || op == NLOR)
             n = node(op, n, r);
@@ -1111,11 +1121,11 @@ struct Node *ternary(void)
 {
     struct Node *n = climb(1);
     struct Node *c;
-    if (!eat("?"))
+    if (!accept_token("?"))
         return n;
     c = node(NCOND, n, 0);
     c->b = expr();
-    expect(":");
+    expect_token(":");
     c->c = ternary();
     c->ty = c->b->ty;
     if (c->ty->kind == TARR)
@@ -1128,7 +1138,7 @@ struct Node *assign(void)
     struct Node *r;
     int op;
     int c;
-    if (eat("=")) {
+    if (accept_token("=")) {
         r = node(NASSIGN, n, assign());
         r->ty = n->ty;
         if (n->ty->kind == TSTRUCT)
@@ -1144,7 +1154,7 @@ struct Node *assign(void)
              : c == '&' ? NAND
              : c == '|' ? NOR
                         : binop(tstr);
-        next();
+        lex_next_token();
         r = assign();
         if (isptr(n->ty))
             r = scaled(r, n->ty->base->size);
@@ -1158,7 +1168,7 @@ struct Node *assign(void)
 struct Node *expr(void)
 {
     struct Node *n = assign();
-    while (eat(",")) {
+    while (accept_token(",")) {
         n = node(NCOMMA, n, assign());
         n->ty = n->b->ty;
     }
@@ -1176,7 +1186,7 @@ int constexpr_(void)
 
 /* statements and declarations */
 struct Node *stmt(void);
-void localdecl(struct Node **head, struct Node **tail)
+void parse_local_declaration(struct Node **head, struct Node **tail)
 {
     struct Type *b;
     struct Type *t;
@@ -1184,27 +1194,27 @@ void localdecl(struct Node **head, struct Node **tail)
     struct Node *v;
     struct Node *e;
     char name[256];
-    if (is("static"))
+    if (token_is("static"))
         error("static locals unsupported");
-    if (eat("typedef")) {
+    if (accept_token("typedef")) {
         b = basetype();
         t = declarator(b, name);
         s = newsym(name, STYPEDEF, t);
         s->next = locals;
         locals = s;
-        expect(";");
+        expect_token(";");
         return;
     }
     b = basetype();
-    while (!eat(";")) {
+    while (!accept_token(";")) {
         t = declarator(b, name);
         s = newsym(name, SLOCAL, t);
         s->next = locals;
         locals = s;
         s->pnext = curfn->locals;
         curfn->locals = s;
-        if (eat("=")) {
-            if (t->kind == TARR || is("{"))
+        if (accept_token("=")) {
+            if (t->kind == TARR || token_is("{"))
                 error("local aggregate initializer unsupported");
             v = node(NVAR, 0, 0);
             v->sym = s;
@@ -1219,7 +1229,7 @@ void localdecl(struct Node **head, struct Node **tail)
                 *head = v;
             *tail = v;
         }
-        eat(",");
+        accept_token(",");
     }
 }
 struct Node *block(void)
@@ -1229,9 +1239,9 @@ struct Node *block(void)
     struct Node *tail = 0;
     struct Node *s;
     struct Sym *mark = locals;
-    while (!eat("}")) {
+    while (!accept_token("}")) {
         if (istype())
-            localdecl(&head, &tail);
+            parse_local_declaration(&head, &tail);
         else {
             s = stmt();
             if (tail)
@@ -1251,107 +1261,107 @@ struct Node *stmt(void)
 {
     struct Node *n;
     struct Node *old;
-    if (eat("{"))
+    if (accept_token("{"))
         return block();
-    if (eat(";"))
+    if (accept_token(";"))
         return node(SBLOCK, 0, 0);
-    if (eat("if")) {
+    if (accept_token("if")) {
         n = node(SIF, 0, 0);
-        expect("(");
+        expect_token("(");
         n->a = expr();
-        expect(")");
+        expect_token(")");
         n->b = stmt();
-        if (eat("else"))
+        if (accept_token("else"))
             n->c = stmt();
         return n;
     }
-    if (eat("while")) {
+    if (accept_token("while")) {
         n = node(SFOR, 0, 0);
-        expect("(");
+        expect_token("(");
         n->b = expr();
-        expect(")");
+        expect_token(")");
         n->d = stmt();
         return n;
     }
-    if (eat("for")) {
+    if (accept_token("for")) {
         n = node(SFOR, 0, 0);
-        expect("(");
+        expect_token("(");
         {
             struct Sym *mark = locals;
             if (istype()) {
                 struct Node *head = 0, *tail = 0;
-                localdecl(&head, &tail); /* C99 for(int i=0;...) initializer */
+                parse_local_declaration(&head, &tail); /* C99 for(int i=0;...) initializer */
                 n->a = node(SBLOCK, head, 0);
             } else {
-                if (!is(";"))
+                if (!token_is(";"))
                     n->a = node(SEXPR, expr(), 0);
-                expect(";");
+                expect_token(";");
             }
-            if (!is(";"))
+            if (!token_is(";"))
                 n->b = expr();
-            expect(";");
-            if (!is(")"))
+            expect_token(";");
+            if (!token_is(")"))
                 n->c = node(SEXPR, expr(), 0);
-            expect(")");
+            expect_token(")");
             n->d = stmt();
             locals = mark; /* for-scope local names do not escape the loop */
         }
         return n;
     }
-    if (eat("do")) {
+    if (accept_token("do")) {
         n = node(SDO, 0, 0);
         n->d = stmt();
-        expect("while");
-        expect("(");
+        expect_token("while");
+        expect_token("(");
         n->b = expr();
-        expect(")");
-        expect(";");
+        expect_token(")");
+        expect_token(";");
         return n;
     }
-    if (eat("return")) {
+    if (accept_token("return")) {
         n = node(SRET, 0, 0);
-        if (!is(";"))
+        if (!token_is(";"))
             n->a = expr();
-        expect(";");
+        expect_token(";");
         return n;
     }
-    if (eat("break")) {
-        expect(";");
+    if (accept_token("break")) {
+        expect_token(";");
         return node(SBREAK, 0, 0);
     }
-    if (eat("continue")) {
-        expect(";");
+    if (accept_token("continue")) {
+        expect_token(";");
         return node(SCONT, 0, 0);
     }
-    if (eat("switch")) {
+    if (accept_token("switch")) {
         n = node(SSWITCH, 0, 0);
-        expect("(");
+        expect_token("(");
         n->a = expr();
-        expect(")");
+        expect_token(")");
         old = cursw;
         cursw = n;
         n->d = stmt();
         cursw = old;
         return n;
     }
-    if (is("case") || is("default")) {
+    if (token_is("case") || token_is("default")) {
         if (!cursw)
             error("case outside switch");
-        if (eat("case")) {
+        if (accept_token("case")) {
             n = node(SCASE, 0, 0);
             n->val = constexpr_();
             n->c = cursw->c;
             cursw->c = n;
         } else {
-            next();
+            lex_next_token();
             n = node(SDEFAULT, 0, 0);
             cursw->b = n;
         }
-        expect(":");
+        expect_token(":");
         return n;
     }
     n = node(SEXPR, expr(), 0);
-    expect(";");
+    expect_token(";");
     return n;
 }
 void store(int off, int v, int size)
@@ -1368,20 +1378,20 @@ void ginit(struct Type *t, int off)
     if (t->kind == TARR && tk == KSTR && t->base->size == 1) {
         for (i = 0; i <= tlen && i < t->size; i++)
             data[off + i] = tstr[i];
-        next();
+        lex_next_token();
         return;
     }
-    if (eat("{")) {
+    if (accept_token("{")) {
         m = t->members;
         i = 0;
-        while (!eat("}")) {
+        while (!accept_token("}")) {
             if (t->kind == TARR)
                 ginit(t->base, off + i++ * t->base->size);
             else {
                 ginit(m->ty, off + m->off);
                 m = m->next;
             }
-            eat(",");
+            accept_token(",");
         }
         return;
     }
@@ -1409,23 +1419,23 @@ int countinit(void)
     int item = 0;
     if (tk == KSTR)
         return tlen + 1;
-    next();
+    lex_next_token();
     while (tk != KEOF) {
-        if (!lvl && is("}"))
+        if (!lvl && token_is("}"))
             break;
-        if (!lvl && is(","))
+        if (!lvl && token_is(","))
             item = 0;
         else {
             if (!item) {
                 n++;
                 item = 1;
             }
-            if (is("{") || is("("))
+            if (token_is("{") || token_is("("))
                 lvl++;
-            if (is("}") || is(")"))
+            if (token_is("}") || token_is(")"))
                 lvl--;
         }
-        next();
+        lex_next_token();
     }
     p = sp;
     depth = sd;
@@ -1435,7 +1445,7 @@ int countinit(void)
     tstr[1] = 0;
     return n;
 }
-void toplevel(void)
+void parse_top_level_declaration(void)
 {
     struct Type *b;
     struct Type *t;
@@ -1445,17 +1455,17 @@ void toplevel(void)
     char pn[256];
     int td;
     int ext;
-    td = eat("typedef");
-    ext = is("extern");
+    td = accept_token("typedef");
+    ext = token_is("extern");
     b = basetype();
-    while (!eat(";")) {
+    while (!accept_token(";")) {
         t = declarator(b, name);
         if (td) {
             addglobal(name, STYPEDEF, t);
-            eat(",");
+            accept_token(",");
             continue;
         }
-        if (eat("(")) {
+        if (accept_token("(")) {
             s = lookin(globals, name);
             if (!s)
                 s = addglobal(name, SFUNC, t);
@@ -1465,13 +1475,13 @@ void toplevel(void)
             s->params = 0;
             last = 0;
             curfn = s;
-            while (!eat(")")) {
+            while (!accept_token(")")) {
                 struct Type *pt;
                 struct Sym *v;
-                if (eat("..."))
+                if (accept_token("..."))
                     error("varargs unsupported");
                 pt = basetype();
-                if (pt == tvoid && is(")"))
+                if (pt == tvoid && token_is(")"))
                     continue;
                 pt = declarator(pt, pn);
                 if (pt->kind == TARR)
@@ -1484,22 +1494,22 @@ void toplevel(void)
                 else
                     s->params = v;
                 last = v;
-                eat(",");
+                accept_token(",");
             }
-            if (eat("{")) {
+            if (accept_token("{")) {
                 s->body = block();
                 locals = 0;
                 return;
             }
             locals = 0;
-            eat(",");
+            accept_token(",");
             continue;
         }
         s = lookin(globals, name);
         if (!s) {
             s = addglobal(name, SGLOBAL, t);
             s->val = ext;
-            if (eat("=")) {
+            if (accept_token("=")) {
                 if (t->kind == TARR && !t->size) {
                     t->size = countinit() * t->base->size;
                 }
@@ -1511,69 +1521,74 @@ void toplevel(void)
                 s->val = 2;
                 ginit(t, s->off);
             }
-        } else if (eat("="))
+        } else if (accept_token("="))
             error("redefinition");
-        eat(",");
+        accept_token(",");
     }
 }
 
-/* SH4 encoding */
-void w16(int at, int v)
+/* ========================================================================
+ * SH4 machine encoder: every emit_instruction_word writes exactly one
+ * 16-bit big-endian instruction. Constants use PC-relative materialization
+ * when they cannot fit an 8-bit immediate. R0 is the expression accumulator;
+ * R1 is the secondary operand. PR and R8-R14 follow the private SON5H ABI.
+ * ======================================================================== */
+void patch_instruction_word(int at, int v)
 {
     code[at] = (v >> 8) & 255;
     code[at + 1] = v & 255;
 }
-void ins(int v)
+void emit_instruction_word(int v)
 {
     if (pc + 2 >= CODEMAX)
         error("code full");
-    w16(pc, v);
+    patch_instruction_word(pc, v);
     pc += 2;
 }
-void rr(int base, int n, int m)
+void emit_register_instruction(int base, int n, int m)
 {
-    ins(base | (n << 8) | (m << 4));
+    emit_instruction_word(base | (n << 8) | (m << 4));
 }
-void mov(int n, int m)
+void emit_move_register(int n, int m)
 {
-    rr(0x6003, n, m);
+    emit_register_instruction(0x6003, n, m);
 }
-void movi(int n, int v)
+void emit_move_immediate(int n, int v)
 {
-    ins(0xE000 | (n << 8) | (v & 255));
+    emit_instruction_word(0xE000 | (n << 8) | (v & 255));
 }
-void addi(int n, int v)
+void emit_add_immediate(int n, int v)
 {
-    ins(0x7000 | (n << 8) | (v & 255));
+    emit_instruction_word(0x7000 | (n << 8) | (v & 255));
 }
-void push(int r)
+void emit_push_register(int r)
 {
-    rr(0x2006, 15, r);
+    emit_register_instruction(0x2006, 15, r);
 }
-void pop(int r)
+void emit_pop_register(int r)
 {
-    rr(0x6006, r, 15);
+    emit_register_instruction(0x6006, r, 15);
 }
-void nop(void)
+void emit_nop(void)
 {
-    ins(0x0009);
+    emit_instruction_word(0x0009);
 }
-void loadc(int r, int v)
+void emit_integer_constant(int r, int v)
 {
     int lo;
     if (v >= -128 && v <= 127) {
-        movi(r, v);
+        emit_move_immediate(r, v);
         return;
     }
     lo = v & 255;
     if (lo > 127)
         lo -= 256;
-    loadc(r, (v - lo) >> 8);
-    ins(0x4018 | (r << 8));
+    emit_integer_constant(r, (v - lo) >> 8);
+    emit_instruction_word(0x4018 | (r << 8));
     if (lo)
-        addi(r, lo);
+        emit_add_immediate(r, lo);
 }
-void fixed24(int at, int r, int v)
+void emit_24bit_displacement(int at, int r, int v)
 {
     /* always 5 instructions, patchable */
     int b0 = v & 255;
@@ -1587,25 +1602,30 @@ void fixed24(int at, int r, int v)
         b1 -= 256;
     v = (v - b1) >> 8;
     b2 = v & 255;
-    w16(at, 0xE000 | (r << 8) | b2);
-    w16(at + 2, 0x4018 | (r << 8));
-    w16(at + 4, 0x7000 | (r << 8) | (b1 & 255));
-    w16(at + 6, 0x4018 | (r << 8));
-    w16(at + 8, 0x7000 | (r << 8) | (b0 & 255));
+    patch_instruction_word(at, 0xE000 | (r << 8) | b2);
+    patch_instruction_word(at + 2, 0x4018 | (r << 8));
+    patch_instruction_word(at + 4, 0x7000 | (r << 8) | (b1 & 255));
+    patch_instruction_word(at + 6, 0x4018 | (r << 8));
+    patch_instruction_word(at + 8, 0x7000 | (r << 8) | (b0 & 255));
 }
-void addconst(int r, int v)
+void emit_add_constant(int r, int v)
 {
     if (!v)
         return;
     if (v >= -128 && v <= 127)
-        addi(r, v);
+        emit_add_immediate(r, v);
     else {
-        loadc(3, v);
-        rr(0x300C, r, 3);
+        emit_integer_constant(3, v);
+        emit_register_instruction(0x300C, r, 3);
     }
 }
 
-/* jumps: kind 0 = always, 1 = if T, 2 = if !T. Size grows until it fits. */
+/* Branch relaxation is iterative because extending one branch changes the
+ * offset of later labels. Each function is re-emitted until short/medium/far
+ * branch encodings stabilize. kind=0 unconditional; 1 on T; 2 on !T.
+ * A SH4 conditional branch has an 8-bit displacement; BRA has 12 bits;
+ * farther transfers materialize an offset and use BRAF with a delay slot.
+ */
 int labpos[NJ];
 int nlab;
 int jlong[NJ];
@@ -1613,17 +1633,17 @@ int jat[NJ];
 int jlab[NJ];
 int jkind[NJ];
 int njmp;
-int newlab(void)
+int new_branch_label(void)
 {
     if (nlab >= NJ)
         error("function too big");
     return nlab++;
 }
-void place(int l)
+void place_branch_label(int l)
 {
     labpos[l] = pc;
 }
-void jump(int kind, int l)
+void emit_branch(int kind, int l)
 {
     int j = njmp++;
     int i;
@@ -1634,28 +1654,28 @@ void jump(int kind, int l)
     jkind[j] = kind;
     if (!jlong[j]) {
         if (kind)
-            ins(0);
+            emit_instruction_word(0);
         else {
-            ins(0);
-            nop();
+            emit_instruction_word(0);
+            emit_nop();
         }
         return;
     }
     if (kind)
-        ins(0);
+        emit_instruction_word(0);
     if (jlong[j] == 1) {
         if (kind) {
-            ins(0);
-            nop();
+            emit_instruction_word(0);
+            emit_nop();
         }
         return;
     }
     for (i = 0; i < 5; i++)
-        ins(0);
-    ins(0x0123 & 0xF0FF);
-    nop();
+        emit_instruction_word(0);
+    emit_instruction_word(0x0123 & 0xF0FF);
+    emit_nop();
 }
-int fixjumps(void)
+int relax_branch_displacements(void)
 {
     int j;
     int d;
@@ -1672,19 +1692,19 @@ int fixjumps(void)
                     jlong[j] = 1;
                     changed = 1;
                 } else
-                    w16(at, (k == 1 ? 0x8900 : 0x8B00) | (d & 255));
+                    patch_instruction_word(at, (k == 1 ? 0x8900 : 0x8B00) | (d & 255));
             } else {
                 if (d < -2048 || d > 2047) {
                     jlong[j] = 1;
                     changed = 1;
                 } else
-                    w16(at, 0xA000 | (d & 4095));
+                    patch_instruction_word(at, 0xA000 | (d & 4095));
             }
             continue;
         }
         if (jlong[j] == 1) {
             if (k) {
-                w16(at, (k == 1 ? 0x8B00 : 0x8900) | 1);
+                patch_instruction_word(at, (k == 1 ? 0x8B00 : 0x8900) | 1);
                 at += 2;
             }
             d = (labpos[jlab[j]] - at - 4) >> 1;
@@ -1692,20 +1712,25 @@ int fixjumps(void)
                 jlong[j] = 2;
                 changed = 1;
             } else
-                w16(at, 0xA000 | (d & 4095));
+                patch_instruction_word(at, 0xA000 | (d & 4095));
             continue;
         }
         if (k) {
-            w16(at, (k == 1 ? 0x8B00 : 0x8900) | 6);
+            patch_instruction_word(at, (k == 1 ? 0x8B00 : 0x8900) | 6);
             at += 2;
         }
-        fixed24(at, 1, labpos[jlab[j]] - (at + 14));
-        w16(at + 10, 0x0123); /* braf r1 */
+        emit_24bit_displacement(at, 1, labpos[jlab[j]] - (at + 14));
+        patch_instruction_word(at + 10, 0x0123); /* braf r1 */
     }
     return changed;
 }
 
-/* code generation */
+/* ========================================================================
+ * AST-to-SH4 lowering. Leaf detection and R0/R1 operand ordering avoid
+ * unnecessary spills; direct register-based field access and comparison/
+ * branch fusion are intentional code-size/runtime optimizations.
+ * The full shecc SSA/VIR optimizer is NOT called from this core.
+ * ======================================================================== */
 int callat[NCALLS];
 struct Sym *callfn[NCALLS];
 int ncall;
@@ -1715,7 +1740,7 @@ int retlab;
 struct Sym *fdiv;
 int divpos;
 int udivpos;
-int log2of(int v)
+int log2_if_power_of_two(int v)
 {
     int i;
     for (i = 1; i < 31; i++)
@@ -1727,242 +1752,242 @@ int log2of(int v)
 /* shift r0 left (n > 0) or logically right (n < 0) by a constant; shld handles
  * any amount
  */
-void shiftimm(int n)
+void emit_constant_shift(int n)
 {
     if (n == 1)
-        ins(0x4000);
+        emit_instruction_word(0x4000);
     else if (n == 2)
-        ins(0x4008);
+        emit_instruction_word(0x4008);
     else if (n == -1)
-        ins(0x4001);
+        emit_instruction_word(0x4001);
     else if (n == -2)
-        ins(0x4009);
+        emit_instruction_word(0x4009);
     else {
-        movi(1, n);
-        rr(0x400D, 0, 1);
+        emit_move_immediate(1, n);
+        emit_register_instruction(0x400D, 0, 1);
     }
 }
-void gen(struct Node *n);
-void cond(struct Node *n, int when, int lab);
-void callsym(struct Sym *s)
+void emit_expression(struct Node *n);
+void emit_boolean_branch(struct Node *n, int when, int lab);
+void emit_symbol_call(struct Sym *s)
 {
     if (ncall >= 8000)
         error("too many calls");
     callat[ncall] = pc;
     callfn[ncall++] = s;
     pc += 10;
-    ins(0x0103);
-    nop(); /* bsrf r1 */
+    emit_instruction_word(0x0103);
+    emit_nop(); /* bsrf r1 */
 }
-void load(struct Type *t, int r, int a)
+void emit_typed_load(struct Type *t, int r, int a)
 {
     if (t->kind == TARR || t->kind == TSTRUCT) {
         if (r != a)
-            mov(r, a);
+            emit_move_register(r, a);
         return;
     }
     if (t->size == 1) {
-        rr(0x6000, r, a);
+        emit_register_instruction(0x6000, r, a);
         if (t->uns)
-            rr(0x600C, r, r);
+            emit_register_instruction(0x600C, r, r);
     } else if (t->size == 2) {
-        rr(0x6001, r, a);
+        emit_register_instruction(0x6001, r, a);
         if (t->uns)
-            rr(0x600D, r, r);
+            emit_register_instruction(0x600D, r, r);
     } else
-        rr(0x6002, r, a);
+        emit_register_instruction(0x6002, r, a);
 }
-void extend(struct Type *t, int r)
+void emit_integer_extension(struct Type *t, int r)
 {
     if (t->size == 1 && t->kind == TCHAR)
-        rr(t->uns ? 0x600C : 0x600E, r, r);
+        emit_register_instruction(t->uns ? 0x600C : 0x600E, r, r);
     else if (t->size == 2 && t->kind == TSHORT)
-        rr(t->uns ? 0x600D : 0x600F, r, r);
+        emit_register_instruction(t->uns ? 0x600D : 0x600F, r, r);
 }
-void storemem(struct Type *t, int a, int v)
+void emit_typed_store(struct Type *t, int a, int v)
 {
-    rr(t->size == 1 ? 0x2000 : t->size == 2 ? 0x2001 : 0x2002, a, v);
+    emit_register_instruction(t->size == 1 ? 0x2000 : t->size == 2 ? 0x2001 : 0x2002, a, v);
 }
-void localaddr(int r, int off)
+void emit_stack_address(int r, int off)
 {
-    mov(r, 13);
-    addconst(r, off);
+    emit_move_register(r, 13);
+    emit_add_constant(r, off);
 }
-int inreg(struct Node *n)
+int has_register_local(struct Node *n)
 {
     return n->op == NVAR && n->sym->kind == SLOCAL && n->sym->reg;
 }
-void addr(struct Node *n)
+void emit_lvalue_address(struct Node *n)
 {
     if (n->op == NVAR) {
         if (n->sym->kind == SLOCAL) {
             if (n->sym->reg)
                 error("internal: address of register");
-            localaddr(0, n->sym->off);
+            emit_stack_address(0, n->sym->off);
         } else if (n->sym->kind == SGLOBAL) {
-            loadc(0, n->sym->off);
-            rr(0x300C, 0, 14);
+            emit_integer_constant(0, n->sym->off);
+            emit_register_instruction(0x300C, 0, 14);
         } else
             error("not an lvalue");
     } else if (n->op == NDEREF)
-        gen(n->a);
+        emit_expression(n->a);
     else if (n->op == NMEMBER) {
-        addr(n->a);
-        addconst(0, n->val);
+        emit_lvalue_address(n->a);
+        emit_add_constant(0, n->val);
     } else if (n->op == NSTR) {
-        loadc(0, n->val);
-        rr(0x300C, 0, 14);
+        emit_integer_constant(0, n->val);
+        emit_register_instruction(0x300C, 0, 14);
     } else
         error("not an lvalue");
 }
-int scalar(struct Type *t)
+int is_scalar_type(struct Type *t)
 {
     return t->kind != TARR && t->kind != TSTRUCT;
 }
 /* p->field where p lives in a register and the field fits mov.l @(disp,Rm) */
-int regfield(struct Node *n)
+int has_fast_register_field(struct Node *n)
 {
-    return n->op == NMEMBER && n->a->op == NDEREF && inreg(n->a->a) &&
-           scalar(n->ty) && n->ty->size == 4 && n->val < 64 && !(n->val & 3);
+    return n->op == NMEMBER && n->a->op == NDEREF && has_register_local(n->a->a) &&
+           is_scalar_type(n->ty) && n->ty->size == 4 && n->val < 64 && !(n->val & 3);
 }
 /* leaf operands can be loaded into any register without disturbing others */
-int leaf(struct Node *n)
+int is_simple_operand(struct Node *n)
 {
     if (n->op == NNUM)
         return 1;
     if (n->op == NCAST && n->ty->size == 4)
-        return leaf(n->a);
+        return is_simple_operand(n->a);
     if (n->op == NDEREF)
-        return inreg(n->a) && scalar(n->ty);
-    if (regfield(n))
+        return has_register_local(n->a) && is_scalar_type(n->ty);
+    if (has_fast_register_field(n))
         return 1;
     if (n->op != NVAR)
         return 0;
-    if (inreg(n))
+    if (has_register_local(n))
         return 1;
     return n->sym->kind == SLOCAL && n->ty->size == 4 &&
            n->ty->kind != TSTRUCT && n->ty->kind != TARR && n->sym->off < 64;
 }
-void genleaf(struct Node *n, int r)
+void emit_simple_operand(struct Node *n, int r)
 {
     if (n->op == NNUM)
-        loadc(r, n->val);
+        emit_integer_constant(r, n->val);
     else if (n->op == NCAST)
-        genleaf(n->a, r);
+        emit_simple_operand(n->a, r);
     else if (n->op == NDEREF)
-        load(n->ty, r, n->a->sym->reg);
+        emit_typed_load(n->ty, r, n->a->sym->reg);
     else if (n->op == NMEMBER)
-        ins(0x5000 | (r << 8) | (n->a->a->sym->reg << 4) | (n->val >> 2));
+        emit_instruction_word(0x5000 | (r << 8) | (n->a->a->sym->reg << 4) | (n->val >> 2));
     else if (n->sym->reg)
-        mov(r, n->sym->reg);
+        emit_move_register(r, n->sym->reg);
     else
-        ins(0x5000 | (r << 8) | (13 << 4) | (n->sym->off >> 2));
+        emit_instruction_word(0x5000 | (r << 8) | (13 << 4) | (n->sym->off >> 2));
 }
 /* a -> r0, b -> r1 */
-void operands(struct Node *a, struct Node *b)
+void emit_binary_operands(struct Node *a, struct Node *b)
 {
-    if (leaf(b)) {
-        gen(a);
-        genleaf(b, 1);
-    } else if (leaf(a)) {
-        gen(b);
-        mov(1, 0);
-        genleaf(a, 0);
+    if (is_simple_operand(b)) {
+        emit_expression(a);
+        emit_simple_operand(b, 1);
+    } else if (is_simple_operand(a)) {
+        emit_expression(b);
+        emit_move_register(1, 0);
+        emit_simple_operand(a, 0);
     } else {
-        gen(b);
-        push(0);
-        gen(a);
-        pop(1);
+        emit_expression(b);
+        emit_push_register(0);
+        emit_expression(a);
+        emit_pop_register(1);
     }
 }
-void arith(int op, int u)
+void emit_binary_arithmetic(int op, int u)
 {
     if (op == NADD)
-        rr(0x300C, 0, 1);
+        emit_register_instruction(0x300C, 0, 1);
     else if (op == NSUB)
-        rr(0x3008, 0, 1);
+        emit_register_instruction(0x3008, 0, 1);
     else if (op == NMUL) {
-        rr(0x0007, 0, 1);
-        ins(0x001A);
+        emit_register_instruction(0x0007, 0, 1);
+        emit_instruction_word(0x001A);
     } else if (op == NAND)
-        rr(0x2009, 0, 1);
+        emit_register_instruction(0x2009, 0, 1);
     else if (op == NOR)
-        rr(0x200B, 0, 1);
+        emit_register_instruction(0x200B, 0, 1);
     else if (op == NXOR)
-        rr(0x200A, 0, 1);
+        emit_register_instruction(0x200A, 0, 1);
     else if (op == NSHL)
-        rr(0x400D, 0, 1);
+        emit_register_instruction(0x400D, 0, 1);
     else if (op == NSHR) {
-        rr(0x600B, 1, 1);
-        rr(u ? 0x400D : 0x400C, 0, 1);
+        emit_register_instruction(0x600B, 1, 1);
+        emit_register_instruction(u ? 0x400D : 0x400C, 0, 1);
     } else {
-        mov(4, 0);
-        mov(5, 1);
-        callsym(0);
+        emit_move_register(4, 0);
+        emit_move_register(5, 1);
+        emit_symbol_call(0);
         callfn[ncall - 1] = 0;
         if (u)
             callat[ncall - 1] |= 0x1000000;
         if (op == NMOD)
-            mov(0, 2);
+            emit_move_register(0, 2);
     }
 }
 /* sets T from comparison; returns the T value meaning "true" */
-int compare(struct Node *n)
+int emit_comparison_flags(struct Node *n)
 {
     int u = n->val;
     if ((n->op == NEQ || n->op == NNE) && n->b->op == NNUM &&
         n->b->val >= -128 && n->b->val <= 127) {
-        gen(n->a);
-        ins(0x8800 | (n->b->val & 255));
+        emit_expression(n->a);
+        emit_instruction_word(0x8800 | (n->b->val & 255));
         return n->op == NEQ;
     }
-    operands(n->a, n->b);
+    emit_binary_operands(n->a, n->b);
     if (n->op == NEQ || n->op == NNE) {
-        rr(0x3000, 0, 1);
+        emit_register_instruction(0x3000, 0, 1);
         return n->op == NEQ;
     }
     if (n->op == NLT) {
-        rr(u ? 0x3002 : 0x3003, 0, 1);
+        emit_register_instruction(u ? 0x3002 : 0x3003, 0, 1);
         return 0;
     } /* !(a >= b) */
-    rr(u ? 0x3006 : 0x3007, 0, 1);
+    emit_register_instruction(u ? 0x3006 : 0x3007, 0, 1);
     return 0; /* !(a > b) */
 }
-void cond(struct Node *n, int when, int lab)
+void emit_boolean_branch(struct Node *n, int when, int lab)
 {
     int t;
     int skip;
     if (n->op >= NEQ && n->op <= NLE) {
-        t = compare(n);
-        jump((t == when) ? 1 : 2, lab);
+        t = emit_comparison_flags(n);
+        emit_branch((t == when) ? 1 : 2, lab);
         return;
     }
     if (n->op == NNOT) {
-        cond(n->a, !when, lab);
+        emit_boolean_branch(n->a, !when, lab);
         return;
     }
     if (n->op == NLAND || n->op == NLOR) {
         if ((n->op == NLOR) == when) {
-            cond(n->a, when, lab);
-            cond(n->b, when, lab);
+            emit_boolean_branch(n->a, when, lab);
+            emit_boolean_branch(n->b, when, lab);
         } else {
-            skip = newlab();
-            cond(n->a, !when, skip);
-            cond(n->b, when, lab);
-            place(skip);
+            skip = new_branch_label();
+            emit_boolean_branch(n->a, !when, skip);
+            emit_boolean_branch(n->b, when, lab);
+            place_branch_label(skip);
         }
         return;
     }
     if (n->op == NNUM) {
         if ((n->val != 0) == when)
-            jump(0, lab);
+            emit_branch(0, lab);
         return;
     }
-    gen(n);
-    rr(0x2008, 0, 0);
-    jump(when ? 2 : 1, lab);
+    emit_expression(n);
+    emit_register_instruction(0x2008, 0, 0);
+    emit_branch(when ? 2 : 1, lab);
 }
-void gencall(struct Node *n)
+void emit_function_call(struct Node *n)
 {
     struct Node *args[16];
     struct Node *a;
@@ -1976,26 +2001,26 @@ void gencall(struct Node *n)
     if (c <= 4) {
         int simple = 1;
         for (i = 0; i < c; i++)
-            if (!leaf(args[i]))
+            if (!is_simple_operand(args[i]))
                 simple = 0;
         if (simple) {
             for (i = 0; i < c; i++)
-                genleaf(args[i], 4 + i);
-            callsym(n->sym);
+                emit_simple_operand(args[i], 4 + i);
+            emit_symbol_call(n->sym);
             return;
         }
     }
     for (i = c - 1; i >= 0; i--) {
-        gen(args[i]);
-        push(0);
+        emit_expression(args[i]);
+        emit_push_register(0);
     }
     for (i = 0; i < c && i < 4; i++)
-        pop(4 + i);
-    callsym(n->sym);
+        emit_pop_register(4 + i);
+    emit_symbol_call(n->sym);
     if (c > 4)
-        addconst(15, 4 * (c - 4));
+        emit_add_constant(15, 4 * (c - 4));
 }
-void gen(struct Node *n)
+void emit_expression(struct Node *n)
 {
     int l1;
     int l2;
@@ -2003,194 +2028,194 @@ void gen(struct Node *n)
     struct Type *ty;
     switch (n->op) {
     case NNUM:
-        loadc(0, n->val);
+        emit_integer_constant(0, n->val);
         break;
     case NSTR:
-        addr(n);
+        emit_lvalue_address(n);
         break;
     case NVAR:
-        if (inreg(n))
-            mov(0, n->sym->reg);
-        else if (leaf(n))
-            genleaf(n, 0);
+        if (has_register_local(n))
+            emit_move_register(0, n->sym->reg);
+        else if (is_simple_operand(n))
+            emit_simple_operand(n, 0);
         else {
-            addr(n);
-            load(n->ty, 0, 0);
+            emit_lvalue_address(n);
+            emit_typed_load(n->ty, 0, 0);
         }
         break;
     case NDEREF:
-        if (leaf(n))
-            genleaf(n, 0);
+        if (is_simple_operand(n))
+            emit_simple_operand(n, 0);
         else {
-            gen(n->a);
-            load(n->ty, 0, 0);
+            emit_expression(n->a);
+            emit_typed_load(n->ty, 0, 0);
         }
         break;
     case NMEMBER:
-        if (regfield(n))
-            genleaf(n, 0);
+        if (has_fast_register_field(n))
+            emit_simple_operand(n, 0);
         else {
-            addr(n);
-            load(n->ty, 0, 0);
+            emit_lvalue_address(n);
+            emit_typed_load(n->ty, 0, 0);
         }
         break;
     case NADDR:
-        addr(n->a);
+        emit_lvalue_address(n->a);
         break;
     case NCAST:
-        gen(n->a);
-        extend(n->ty, 0);
+        emit_expression(n->a);
+        emit_integer_extension(n->ty, 0);
         break;
     case NCOMMA:
-        gen(n->a);
-        gen(n->b);
+        emit_expression(n->a);
+        emit_expression(n->b);
         break;
     case NNEG:
-        gen(n->a);
-        rr(0x600B, 0, 0);
+        emit_expression(n->a);
+        emit_register_instruction(0x600B, 0, 0);
         break;
     case NBNOT:
-        gen(n->a);
-        rr(0x6007, 0, 0);
+        emit_expression(n->a);
+        emit_register_instruction(0x6007, 0, 0);
         break;
     case NNOT:
-        gen(n->a);
-        rr(0x2008, 0, 0);
-        ins(0x0029);
+        emit_expression(n->a);
+        emit_register_instruction(0x2008, 0, 0);
+        emit_instruction_word(0x0029);
         break;
     case NASSIGN:
-        if (inreg(n->a)) {
-            gen(n->b);
-            extend(n->ty, 0);
-            mov(n->a->sym->reg, 0);
-        } else if (leaf(n->b)) {
-            addr(n->a);
-            genleaf(n->b, 1);
-            storemem(n->ty, 0, 1);
-            mov(0, 1);
-            extend(n->ty, 0);
+        if (has_register_local(n->a)) {
+            emit_expression(n->b);
+            emit_integer_extension(n->ty, 0);
+            emit_move_register(n->a->sym->reg, 0);
+        } else if (is_simple_operand(n->b)) {
+            emit_lvalue_address(n->a);
+            emit_simple_operand(n->b, 1);
+            emit_typed_store(n->ty, 0, 1);
+            emit_move_register(0, 1);
+            emit_integer_extension(n->ty, 0);
         } else {
-            addr(n->a);
-            push(0);
-            gen(n->b);
-            pop(1);
-            storemem(n->ty, 1, 0);
-            extend(n->ty, 0);
+            emit_lvalue_address(n->a);
+            emit_push_register(0);
+            emit_expression(n->b);
+            emit_pop_register(1);
+            emit_typed_store(n->ty, 1, 0);
+            emit_integer_extension(n->ty, 0);
         }
         break;
     case NOPASSIGN:
     case NPOSTINC:
         ty = n->a->ty;
-        if (inreg(n->a)) {
+        if (has_register_local(n->a)) {
             t = n->a->sym->reg;
             if (n->op == NPOSTINC) {
-                mov(0, t);
-                addconst(t, n->val);
-                extend(ty, t);
+                emit_move_register(0, t);
+                emit_add_constant(t, n->val);
+                emit_integer_extension(ty, t);
             } else {
-                if (leaf(n->b)) {
-                    mov(0, t);
-                    genleaf(n->b, 1);
+                if (is_simple_operand(n->b)) {
+                    emit_move_register(0, t);
+                    emit_simple_operand(n->b, 1);
                 } else {
-                    gen(n->b);
-                    mov(1, 0);
-                    mov(0, t);
+                    emit_expression(n->b);
+                    emit_move_register(1, 0);
+                    emit_move_register(0, t);
                 }
-                arith(n->val, isuns(ty) || (isuns(n->b->ty) && n->val != NSHR));
-                extend(ty, 0);
-                mov(t, 0);
+                emit_binary_arithmetic(n->val, isuns(ty) || (isuns(n->b->ty) && n->val != NSHR));
+                emit_integer_extension(ty, 0);
+                emit_move_register(t, 0);
             }
         } else if (n->op == NPOSTINC) {
-            addr(n->a);
-            mov(2, 0);
-            load(ty, 0, 2);
-            mov(1, 0);
-            addconst(1, n->val);
-            storemem(ty, 2, 1);
+            emit_lvalue_address(n->a);
+            emit_move_register(2, 0);
+            emit_typed_load(ty, 0, 2);
+            emit_move_register(1, 0);
+            emit_add_constant(1, n->val);
+            emit_typed_store(ty, 2, 1);
         } else {
-            addr(n->a);
-            push(0);
-            gen(n->b);
-            mov(1, 0);
-            rr(0x6002, 2, 15);
-            load(ty, 0, 2);
-            arith(n->val, isuns(ty) || (isuns(n->b->ty) && n->val != NSHR));
-            pop(1);
-            storemem(ty, 1, 0);
-            extend(ty, 0);
+            emit_lvalue_address(n->a);
+            emit_push_register(0);
+            emit_expression(n->b);
+            emit_move_register(1, 0);
+            emit_register_instruction(0x6002, 2, 15);
+            emit_typed_load(ty, 0, 2);
+            emit_binary_arithmetic(n->val, isuns(ty) || (isuns(n->b->ty) && n->val != NSHR));
+            emit_pop_register(1);
+            emit_typed_store(ty, 1, 0);
+            emit_integer_extension(ty, 0);
         }
         break;
     case NCALL:
-        gencall(n);
+        emit_function_call(n);
         break;
     case NCOND:
-        l1 = newlab();
-        l2 = newlab();
-        cond(n->a, 0, l1);
-        gen(n->b);
-        jump(0, l2);
-        place(l1);
-        gen(n->c);
-        place(l2);
+        l1 = new_branch_label();
+        l2 = new_branch_label();
+        emit_boolean_branch(n->a, 0, l1);
+        emit_expression(n->b);
+        emit_branch(0, l2);
+        place_branch_label(l1);
+        emit_expression(n->c);
+        place_branch_label(l2);
         break;
     case NEQ:
     case NNE:
     case NLT:
     case NLE:
-        t = compare(n);
-        ins(0x0029);
+        t = emit_comparison_flags(n);
+        emit_instruction_word(0x0029);
         if (!t)
-            ins(0xCA01);
+            emit_instruction_word(0xCA01);
         break;
     case NLAND:
     case NLOR:
-        l1 = newlab();
-        l2 = newlab();
-        cond(n, 0, l1);
-        movi(0, 1);
-        jump(0, l2);
-        place(l1);
-        movi(0, 0);
-        place(l2);
+        l1 = new_branch_label();
+        l2 = new_branch_label();
+        emit_boolean_branch(n, 0, l1);
+        emit_move_immediate(0, 1);
+        emit_branch(0, l2);
+        place_branch_label(l1);
+        emit_move_immediate(0, 0);
+        place_branch_label(l2);
         break;
     default:
         if (n->b->op == NNUM && (n->op == NADD || n->op == NSUB)) {
             t = n->op == NADD ? n->b->val : -n->b->val;
             if (t >= -128 && t <= 127) {
-                gen(n->a);
+                emit_expression(n->a);
                 if (t)
-                    addi(0, t);
+                    emit_add_immediate(0, t);
                 break;
             }
         }
 #ifdef SH4CC_ADVANCED
         if (sh4cc_optimization_level >= 2 && n->b->op == NNUM &&
-            (t = log2of(n->b->val)) > 0) {
+            (t = log2_if_power_of_two(n->b->val)) > 0) {
 #else
-        if (n->b->op == NNUM && (t = log2of(n->b->val)) > 0) {
+        if (n->b->op == NNUM && (t = log2_if_power_of_two(n->b->val)) > 0) {
 #endif
             if (n->op == NMUL) {
-                gen(n->a);
-                shiftimm(t);
+                emit_expression(n->a);
+                emit_constant_shift(t);
                 break;
             }
             if (n->op == NDIV && n->val) {
-                gen(n->a);
-                shiftimm(-t);
+                emit_expression(n->a);
+                emit_constant_shift(-t);
                 break;
             }
             if (n->op == NMOD && n->val && n->b->val <= 128) {
-                gen(n->a);
-                loadc(1, n->b->val - 1);
-                rr(0x2009, 0, 1);
+                emit_expression(n->a);
+                emit_integer_constant(1, n->b->val - 1);
+                emit_register_instruction(0x2009, 0, 1);
                 break;
             }
         }
-        operands(n->a, n->b);
-        arith(n->op, n->val || (n->ty->kind == TPTR && n->op == NSHR));
+        emit_binary_operands(n->a, n->b);
+        emit_binary_arithmetic(n->op, n->val || (n->ty->kind == TPTR && n->op == NSHR));
     }
 }
-void genstmt(struct Node *n)
+void emit_statement(struct Node *n)
 {
     int l1;
     int l2;
@@ -2202,100 +2227,105 @@ void genstmt(struct Node *n)
         return;
     switch (n->op) {
     case SEXPR:
-        gen(n->a);
+        emit_expression(n->a);
         break;
     case SBLOCK:
         for (s = n->a; s; s = s->next)
-            genstmt(s);
+            emit_statement(s);
         break;
     case SIF:
-        l1 = newlab();
-        cond(n->a, 0, l1);
-        genstmt(n->b);
+        l1 = new_branch_label();
+        emit_boolean_branch(n->a, 0, l1);
+        emit_statement(n->b);
         if (n->c) {
-            l2 = newlab();
-            jump(0, l2);
-            place(l1);
-            genstmt(n->c);
-            place(l2);
+            l2 = new_branch_label();
+            emit_branch(0, l2);
+            place_branch_label(l1);
+            emit_statement(n->c);
+            place_branch_label(l2);
         } else
-            place(l1);
+            place_branch_label(l1);
         break;
     case SFOR:
     case SDO:
         ob = brklab;
         oc = cntlab;
-        l1 = newlab();
-        l2 = newlab();
-        l3 = newlab();
+        l1 = new_branch_label();
+        l2 = new_branch_label();
+        l3 = new_branch_label();
         brklab = l2;
         cntlab = l3;
-        genstmt(n->a);
+        emit_statement(n->a);
         if (n->op == SFOR)
-            jump(0, n->b ? newlab() : l1);
+            emit_branch(0, n->b ? new_branch_label() : l1);
         l3 = n->op == SFOR && n->b ? nlab - 1 : -1;
-        place(l1);
-        genstmt(n->d);
-        place(cntlab);
-        genstmt(n->c);
+        place_branch_label(l1);
+        emit_statement(n->d);
+        place_branch_label(cntlab);
+        emit_statement(n->c);
         if (l3 >= 0)
-            place(l3);
+            place_branch_label(l3);
         if (n->op == SFOR && !n->b) {
-            jump(0, l1);
+            emit_branch(0, l1);
         } else
-            cond(n->b, 1, l1);
-        place(l2);
+            emit_boolean_branch(n->b, 1, l1);
+        place_branch_label(l2);
         brklab = ob;
         cntlab = oc;
         break;
     case SSWITCH:
         ob = brklab;
-        brklab = newlab();
-        gen(n->a);
+        brklab = new_branch_label();
+        emit_expression(n->a);
         for (s = n->c; s; s = s->c) {
             s->val = s->val;
             s->ty = tint;
             s->sym = 0;
-            l1 = newlab();
+            l1 = new_branch_label();
             s->d = num(l1);
             if (s->val >= -128 && s->val <= 127)
-                ins(0x8800 | (s->val & 255));
+                emit_instruction_word(0x8800 | (s->val & 255));
             else {
-                loadc(1, s->val);
-                rr(0x3000, 0, 1);
+                emit_integer_constant(1, s->val);
+                emit_register_instruction(0x3000, 0, 1);
             }
-            jump(1, l1);
+            emit_branch(1, l1);
         }
         if (n->b) {
-            l1 = newlab();
+            l1 = new_branch_label();
             n->b->d = num(l1);
-            jump(0, l1);
+            emit_branch(0, l1);
         } else
-            jump(0, brklab);
-        genstmt(n->d);
-        place(brklab);
+            emit_branch(0, brklab);
+        emit_statement(n->d);
+        place_branch_label(brklab);
         brklab = ob;
         break;
     case SCASE:
     case SDEFAULT:
-        place(n->d->val);
+        place_branch_label(n->d->val);
         break;
     case SRET:
         if (n->a) {
-            gen(n->a);
-            extend(curfn->ty, 0);
+            emit_expression(n->a);
+            emit_integer_extension(curfn->ty, 0);
         }
-        jump(0, retlab);
+        emit_branch(0, retlab);
         break;
     case SBREAK:
-        jump(0, brklab);
+        emit_branch(0, brklab);
         break;
     case SCONT:
-        jump(0, cntlab);
+        emit_branch(0, cntlab);
         break;
     }
 }
-void genfunc(struct Sym *f)
+/* Per-function greedy local register allocation:
+ * choose up to five most-referenced, address-not-taken scalar locals for
+ * callee-saved R8..R12 (O1/O2 only). Remaining locals are in the R13 frame.
+ * Calling conventions, PR preservation and the delay slot are explicit.
+ */
+void emit_function(struct Sym *f)
 {
     struct Sym *v;
     struct Sym *best;
@@ -2343,85 +2373,90 @@ void genfunc(struct Sym *f)
         ncall = cs;
         nlab = 0;
         njmp = 0;
-        retlab = newlab();
-        push(13);
+        retlab = new_branch_label();
+        emit_push_register(13);
         for (i = 0; i < saved; i++)
-            push(8 + i);
-        ins(0x4F22); /* sts.l pr,@-r15 */
-        addconst(15, -frame);
-        mov(13, 15);
+            emit_push_register(8 + i);
+        emit_instruction_word(0x4F22); /* sts.l pr,@-r15 */
+        emit_add_constant(15, -frame);
+        emit_move_register(13, 15);
         i = 0;
         for (v = f->params; v; v = v->pnext) {
             if (i < 4) {
                 if (v->reg) {
-                    mov(v->reg, 4 + i);
-                    extend(v->ty, v->reg);
+                    emit_move_register(v->reg, 4 + i);
+                    emit_integer_extension(v->ty, v->reg);
                 } else {
-                    localaddr(0, v->off);
-                    storemem(v->ty, 0, 4 + i);
+                    emit_stack_address(0, v->off);
+                    emit_typed_store(v->ty, 0, 4 + i);
                 }
             } else {
-                localaddr(0, frame + 4 * (saved + 2) + 4 * (i - 4));
-                rr(0x6002, 1, 0);
+                emit_stack_address(0, frame + 4 * (saved + 2) + 4 * (i - 4));
+                emit_register_instruction(0x6002, 1, 0);
                 if (v->reg) {
-                    mov(v->reg, 1);
-                    extend(v->ty, v->reg);
+                    emit_move_register(v->reg, 1);
+                    emit_integer_extension(v->ty, v->reg);
                 } else {
-                    localaddr(0, v->off);
-                    storemem(v->ty, 0, 1);
+                    emit_stack_address(0, v->off);
+                    emit_typed_store(v->ty, 0, 1);
                 }
             }
             i++;
         }
-        genstmt(f->body);
-        place(retlab);
-        mov(15, 13);
-        addconst(15, frame);
-        ins(0x4F26); /* lds.l @r15+,pr */
+        emit_statement(f->body);
+        place_branch_label(retlab);
+        emit_move_register(15, 13);
+        emit_add_constant(15, frame);
+        emit_instruction_word(0x4F26); /* lds.l @r15+,pr */
         for (i = saved - 1; i >= 0; i--)
-            pop(8 + i);
-        ins(0x000B);
-        pop(13); /* delay slot */
-    } while (fixjumps());
+            emit_pop_register(8 + i);
+        emit_instruction_word(0x000B);
+        emit_pop_register(13); /* delay slot */
+    } while (relax_branch_displacements());
 }
-void gendiv(int u)
+/* SH4 has no full-width integer DIV instruction. Emit a 32-step DIV1-based
+ * signed or unsigned helper that returns quotient R0 and remainder R2.
+ * Both helpers are currently emitted unconditionally; demand-driven helper
+ * emission is a worthwhile next code-size optimization.
+ */
+void emit_division_runtime(int u)
 {
     /* r4 / r5 -> r0 = quotient, r2 = remainder */
     int i;
     if (!u) {
-        mov(6, 4);
-        rr(0x200A, 6, 5); /* r6 sign of q */
-        mov(7, 4);        /* r7 sign of r */
-        ins(0x4415);
-        ins(0x8900);
-        ins(0x644B); /* cmp/pl r4; bt +0; neg r4 */
-        ins(0x4515);
-        ins(0x8900);
-        ins(0x655B);
+        emit_move_register(6, 4);
+        emit_register_instruction(0x200A, 6, 5); /* r6 sign of q */
+        emit_move_register(7, 4);        /* r7 sign of r */
+        emit_instruction_word(0x4415);
+        emit_instruction_word(0x8900);
+        emit_instruction_word(0x644B); /* cmp/pl r4; bt +0; neg r4 */
+        emit_instruction_word(0x4515);
+        emit_instruction_word(0x8900);
+        emit_instruction_word(0x655B);
     }
-    mov(0, 4);
-    movi(1, 0);
-    ins(0x0019); /* div0u */
+    emit_move_register(0, 4);
+    emit_move_immediate(1, 0);
+    emit_instruction_word(0x0019); /* div0u */
     for (i = 0; i < 32; i++) {
-        ins(0x4024);
-        rr(0x3004, 1, 5);
+        emit_instruction_word(0x4024);
+        emit_register_instruction(0x3004, 1, 5);
     }
-    ins(0x4024);
-    rr(0x0007, 0, 5);
-    ins(0x021A);
-    mov(1, 4);
-    rr(0x3008, 1, 2);
-    mov(2, 1);
+    emit_instruction_word(0x4024);
+    emit_register_instruction(0x0007, 0, 5);
+    emit_instruction_word(0x021A);
+    emit_move_register(1, 4);
+    emit_register_instruction(0x3008, 1, 2);
+    emit_move_register(2, 1);
     if (!u) {
-        ins(0x4611);
-        ins(0x8900);
-        ins(0x600B); /* cmp/pz r6; bt; neg r0 */
-        ins(0x4711);
-        ins(0x8900);
-        ins(0x622B);
+        emit_instruction_word(0x4611);
+        emit_instruction_word(0x8900);
+        emit_instruction_word(0x600B); /* cmp/pz r6; bt; neg r0 */
+        emit_instruction_word(0x4711);
+        emit_instruction_word(0x8900);
+        emit_instruction_word(0x622B);
     }
-    ins(0x000B);
-    nop();
+    emit_instruction_word(0x000B);
+    emit_nop();
 }
 int syscallno(char *s)
 {
@@ -2442,6 +2477,11 @@ int syscallno(char *s)
     return 0;
 #endif
 }
+/* Compilation driver: lex and parse declarations, lay out global data/BSS,
+ * emit startup and the main entry, emit functions, then division helpers.
+ * Finally resolve all function calls and fix up the data-base address.
+ * Errors are delivered to the EDL shell by the integration adapter.
+ */
 void compile(void)
 {
     struct Sym *s;
@@ -2454,9 +2494,9 @@ void compile(void)
     int codelen;
     int j;
     int mova_at;
-    next();
+    lex_next_token();
     while (tk != KEOF)
-        toplevel();
+        parse_top_level_declaration();
     ndata = roundup(ndata, 4);
     bssbase = ndata;
     for (s = globals; s; s = s->next)
@@ -2471,83 +2511,83 @@ void compile(void)
     /* startup: r14 = data base, apply relocations, exit(main(argc, argv)) */
     entry = pc;
 #ifdef SH4CC_ADVANCED
-    push(14);
-    push(8);
-    push(9);
-    ins(0x4F22); /* save R14/R8/R9/PR */
+    emit_push_register(14);
+    emit_push_register(8);
+    emit_push_register(9);
+    emit_instruction_word(0x4F22); /* save R14/R8/R9/PR */
 #endif
     mova_at = pc;
-    ins(0xC700);
-    mov(14, 0); /* mova @(0,pc),r0 -> 4 */
+    emit_instruction_word(0xC700);
+    emit_move_register(14, 0); /* mova @(0,pc),r0 -> 4 */
     dpatch = pc;
     pc += 10;
-    rr(0x300C, 14, 1);
-    mov(8, 4);
-    mov(9, 5);
+    emit_register_instruction(0x300C, 14, 1);
+    emit_move_register(8, 4);
+    emit_move_register(9, 5);
     /* zero bss */
     bssbase = roundup(bssbase, 4);
-    loadc(0, ndata);
-    rr(0x300C, 0, 14);
-    loadc(1, bssbase);
-    rr(0x300C, 1, 14);
-    movi(2, 0);
-    rr(0x3002, 0, 1);
-    ins(0x8903);
-    rr(0x2002, 0, 2);
-    addi(0, 4);
-    ins(0xAFFA);
-    nop();
+    emit_integer_constant(0, ndata);
+    emit_register_instruction(0x300C, 0, 14);
+    emit_integer_constant(1, bssbase);
+    emit_register_instruction(0x300C, 1, 14);
+    emit_move_immediate(2, 0);
+    emit_register_instruction(0x3002, 0, 1);
+    emit_instruction_word(0x8903);
+    emit_register_instruction(0x2002, 0, 2);
+    emit_add_immediate(0, 4);
+    emit_instruction_word(0xAFFA);
+    emit_nop();
     for (i = 0; i < nreloc; i++) {
-        loadc(0, relocs[i]);
-        rr(0x300C, 0, 14);
-        rr(0x6002, 1, 0);
-        rr(0x300C, 1, 14);
-        rr(0x2002, 0, 1);
+        emit_integer_constant(0, relocs[i]);
+        emit_register_instruction(0x300C, 0, 14);
+        emit_register_instruction(0x6002, 1, 0);
+        emit_register_instruction(0x300C, 1, 14);
+        emit_register_instruction(0x2002, 0, 1);
     }
 #ifdef SH4CC_ADVANCED
     /* An EDL entry is passed a service-table pointer, not argc/argv. */
-    movi(4, 0);
-    movi(5, 0);
+    emit_move_immediate(4, 0);
+    emit_move_immediate(5, 0);
 #else
-    mov(4, 8);
-    mov(5, 9);
+    emit_move_register(4, 8);
+    emit_move_register(5, 9);
 #endif
-    callsym(m);
+    emit_symbol_call(m);
 #ifdef SH4CC_ADVANCED
-    ins(0x4F26);
-    pop(9);
-    pop(8);
-    pop(14); /* restore PR + callee saved */
-    ins(0x000B);
-    nop(); /* return R0 to Toybox EDL trampoline */
+    emit_instruction_word(0x4F26);
+    emit_pop_register(9);
+    emit_pop_register(8);
+    emit_pop_register(14); /* restore PR + callee saved */
+    emit_instruction_word(0x000B);
+    emit_nop(); /* return R0 to Toybox EDL trampoline */
 #else
-    mov(4, 0);
-    movi(3, 1);
-    ins(0xC322);
+    emit_move_register(4, 0);
+    emit_move_immediate(3, 1);
+    emit_instruction_word(0xC322);
 #endif
     for (s = globals; s; s = s->next)
         if (s->kind == SFUNC && s->body)
-            genfunc(s);
+            emit_function(s);
     for (s = globals; s; s = s->next)
         if (s->kind == SFUNC && !s->body) {
             j = syscallno(s->name);
             s->off = -1;
             if (j) {
                 s->off = pc;
-                movi(3, j);
-                ins(0xC322);
-                ins(0x000B);
-                nop();
+                emit_move_immediate(3, j);
+                emit_instruction_word(0xC322);
+                emit_instruction_word(0x000B);
+                emit_nop();
             }
         }
     divpos = pc;
-    gendiv(0);
+    emit_division_runtime(0);
     udivpos = pc;
-    gendiv(1);
+    emit_division_runtime(1);
     while (pc & 15)
-        nop();
+        emit_nop();
     codelen = pc;
-    fixed24(dpatch, 1, codelen - ((mova_at & ~3) + 4));
+    emit_24bit_displacement(dpatch, 1, codelen - ((mova_at & ~3) + 4));
     for (i = 0; i < ncall; i++) {
         at = callat[i] & 0xFFFFFF;
         s = callfn[i];
@@ -2559,7 +2599,7 @@ void compile(void)
             j = s->off;
         } else
             j = (callat[i] & 0x1000000) ? udivpos : divpos;
-        fixed24(at, 1, j - (at + 14));
+        emit_24bit_displacement(at, 1, j - (at + 14));
     }
 }
 void setup(void)
