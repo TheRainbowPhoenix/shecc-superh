@@ -148,6 +148,35 @@ static bool sh4_vir_inline_constant(const vir_value_t *v)
     return value <= 127u || value >= 0xffffff80u;
 }
 
+/* A short PC-relative literal island is faster and smaller than the nine
+ * shift/OR instructions needed to synthesize a 32-bit SH4 immediate.
+ * The unconditional BRA skips over the aligned literal data, so no branch
+ * or fall-through path ever decodes that data as instructions. The MOV.L
+ * displacement is computed locally and stays valid if the whole EDL moves.
+ */
+static void sh4_vir_const(sh4_vir_state_t *s, uint32_t value)
+{
+    sh4cc_compiler *c = &s->code;
+    if (value <= 127u || value >= 0xffffff80u) {
+        sc_const(c, value);
+        return;
+    }
+    int site = sc_emit(c, 0xd000); /* mov.l @(disp8,PC),r0 */
+    int skip = sc_bra(c, -1);     /* BRA plus safe NOP delay slot */
+    if (c->length & 1)
+        sc_emit(c, sh4_nop()); /* literal must be 4-byte aligned */
+    int literal = c->length;
+    sc_emit(c, (uint16_t)(value >> 16));
+    sc_emit(c, (uint16_t)value);
+    int base = (site * 2 + 4) & -4;
+    int displacement = (literal * 2 - base) / 4;
+    if (site < 0 || displacement < 0 || displacement > 255)
+        sc_fail(c, "SH4 literal island outside MOV.L PC reach");
+    else
+        c->words[site] = (uint16_t)(0xd000u | displacement);
+    sc_patch(c, skip, c->length);
+}
+
 static void sh4_vir_load(sh4_vir_state_t *s, const vir_value_t *value)
 {
     if (!value || value->id < 0 || value->id >= s->value_count) {
@@ -155,7 +184,7 @@ static void sh4_vir_load(sh4_vir_state_t *s, const vir_value_t *value)
         return;
     }
     if (sh4_vir_inline_constant(value)) {
-        sc_const(&s->code, (uint32_t) value->constant);
+        sh4_vir_const(s, (uint32_t) value->constant);
         return;
     }
     sh4_vir_load_slot(s, value->id);
@@ -473,7 +502,7 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
 
     switch (v->opcode) {
     case VIR_OP_CONST:
-        sc_const(c, (uint32_t) v->constant);
+        sh4_vir_const(s, (uint32_t) v->constant);
         break;
     case VIR_OP_GLOBAL_ADDR: {
         if (!v->addr || v->addr->kind != VIR_ADDRESS_GLOBAL || !v->addr->name ||
