@@ -159,20 +159,23 @@ int edl_main(const uint32_t* api){
     /* Real SHL1 argv: argv[0] is Toybox, argv[1] this command. */
     int n=(int)api[26];
     char **source_argv=(char**)(uintptr_t)api[27];
-    if(n<4 || n>5 || !source_argv)return 2;
-    int flag=0, from=2;
-    if(n==5){
-        if(!source_argv[2] || strcmp(source_argv[2],"-O0"))return 2;
-        flag=1;from=3;
+    if(n<4 || n>6 || !source_argv)return 2;
+    int flag=0, sh4_output=0, from=2;
+    for (;from<n-2;from++) {
+        if(!strcmp(source_argv[from],"-O0"))flag=1;
+        else if(!strcmp(source_argv[from],"--sh4-out"))sh4_output=1;
+        else return 2;
     }
     if(!source_argv[from] || !source_argv[from+1])return 2;
     static char program[]="shecc-rv";
     static char libcflag[]="--no-libc";
     static char noopt[]="--no-opt";
+    static char sh4flag[]="--sh4-out";
     static char outputflag[]="-o";
-    char *a[7];int k=0;
+    char *a[8];int k=0;
     a[k++]=program;a[k++]=libcflag;
     if(flag)a[k++]=noopt;
+    if(sh4_output)a[k++]=sh4flag;
     a[k++]=outputflag;a[k++]=source_argv[from+1];
     a[k++]=source_argv[from];a[k]=0;
     return shecc_rv32_main(k,a);
