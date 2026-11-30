@@ -709,26 +709,29 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
     }
 }
 
-static int sh4_vir_compile(const vir_function_t *graph,
-                           const vir_call_signature_t *signature,
-                           const char *command,
-                           unsigned char *output,
-                           size_t capacity,
-                           size_t *written,
-                           const char **error)
+/* Each function owns its frame, phi-copies, and local branch fixups,
+ * while sharing the final SH4 word stream with the other direct callees. */
+static int sh4_vir_emit_one(sh4_vir_state_t *s,
+                            const vir_function_t *graph,
+                            const vir_call_signature_t *signature,
+                            const char **error)
 {
-    sh4_vir_state_t *s = &sh4_vir_state;
     int highest_root = 0, biggest_phi = 0;
     int next_local_slot;
-
-    if (!graph || !signature || signature->param_count != 0 ||
-        signature->result.type != VIR_TYPE_I32 || graph->next_value_id <= 0 ||
-        graph->next_value_id >= SH4_VIR_MAX_VALUES) {
-        *error = "VIR backend requires small int main(void) without arguments";
+    if (!graph || !signature || signature->param_count < 0 ||
+        signature->param_count > 4 || graph->next_value_id <= 0 ||
+        graph->next_value_id >= SH4_VIR_MAX_VALUES ||
+        (signature->result.type != VIR_TYPE_I32 &&
+         signature->result.type != VIR_TYPE_VOID)) {
+        *error = "unsupported SH4 VIR function signature";
         return -1;
     }
-
-    memset(s, 0, sizeof(*s));
+    s->fixup_count = 0;
+    s->save_pr = 0;
+    for (const vir_block_t *b = graph->blocks; b; b = b->next)
+        for (const vir_effect_t *e = b->effects; e; e = e->next)
+            if (e->kind == VIR_EFFECT_CALL)
+                s->save_pr = 1;
     s->value_count = graph->next_value_id;
     for (int i = 0; i < SH4_VIR_MAX_VALUES; i++)
         s->root_slots[i] = -1;
@@ -794,7 +797,23 @@ static int sh4_vir_compile(const vir_function_t *graph,
         return -1;
     }
 
+
     sh4_vir_prologue(s);
+    int k = 0;
+    for (const vir_value_t *p = graph->blocks->params; p;
+         p = p->param_next) {
+        if (k >= signature->param_count || p->id >= s->value_count) {
+            *error = "SH4 malformed entry function argument";
+            return -1;
+        }
+        sc_emit(&s->code, sh4_mov_rr(4 + k, 0));
+        sh4_vir_store_slot(s, p->id);
+        k++;
+    }
+    if (k != signature->param_count) {
+        *error = "SH4 entry parameter count mismatch";
+        return -1;
+    }
     for (const vir_block_t *b = graph->blocks; b; b = b->next) {
         sh4_vir_block(s, b);
         if (s->code.error)
@@ -809,6 +828,94 @@ static int sh4_vir_compile(const vir_function_t *graph,
             break;
         }
         sc_patch(&s->code, fix->site, s->block_words[fix->target]);
+    }
+    if (s->code.error) {
+        *error = s->code.error;
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Enumerate the entire directly-reachable call graph, then emit functions
+ * into the same position-independent .text. No runtime dynamic linker and
+ * no absolute function pointers are necessary for these direct calls. */
+static int sh4_vir_compile(const vir_function_t *graph,
+                           const vir_call_signature_t *signature,
+                           const char *command,
+                           unsigned char *output,
+                           size_t capacity,
+                           size_t *written,
+                           const char **error)
+{
+    sh4_vir_state_t *s = &sh4_vir_state;
+    if (!graph || !signature || signature->param_count != 0 ||
+        signature->result.type != VIR_TYPE_I32) {
+        *error = "SH4 entry requires int main(void)";
+        return -1;
+    }
+    memset(s, 0, sizeof(*s));
+    s->functions[0].name = "main";
+    s->functions[0].graph = graph;
+    s->functions[0].signature = signature;
+    s->function_count = 1;
+    for (int i = 0; i < s->function_count; i++) {
+        for (const vir_block_t *b = s->functions[i].graph->blocks; b;
+             b = b->next) {
+            for (const vir_effect_t *e = b->effects; e; e = e->next) {
+                if (e->kind != VIR_EFFECT_CALL)
+                    continue;
+                if (!e->callee || e->callee_value) {
+                    *error = "indirect SH4 calls not supported";
+                    return -1;
+                }
+                int k;
+                for (k = 0; k < s->function_count; k++)
+                    if (!strcmp(s->functions[k].name, e->callee))
+                        break;
+                if (k < s->function_count)
+                    continue;
+                if (s->function_count >= SH4_VIR_MAX_FUNCS) {
+                    *error = "too many SH4 functions";
+                    return -1;
+                }
+                func_t *func = find_func((char *) e->callee);
+                if (!func || !func->bbs) {
+                    *error = "SH4 external function has no definition";
+                    return -1;
+                }
+                sh4_vir_function_t *callee =
+                    &s->functions[s->function_count++];
+                callee->name = e->callee;
+                callee->graph = vir_frontend_function(func);
+                callee->signature = vir_frontend_signature(func);
+                if (!callee->graph || !callee->signature) {
+                    *error = "missing called SH4 function VIR";
+                    return -1;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < s->function_count; i++) {
+        s->functions[i].code_word = s->code.length;
+        if (sh4_vir_emit_one(s, s->functions[i].graph,
+                             s->functions[i].signature, error))
+            return -1;
+    }
+    for (int i = 0; i < s->call_count; i++) {
+        int dest = -1;
+        for (int j = 0; j < s->function_count; j++)
+            if (!strcmp(s->functions[j].name, s->callfix[i].callee)) {
+                dest = s->functions[j].code_word;
+                break;
+            }
+        int delta = dest - s->callfix[i].site - 2;
+        if (dest < 0 || delta < -2048 || delta > 2047) {
+            *error = "SH4 BSR target outside 4KB branch range";
+            return -1;
+        }
+        s->code.words[s->callfix[i].site] =
+            (uint16_t) (0xb000 | (delta & 4095));
     }
     if (s->code.error) {
         *error = s->code.error;
