@@ -176,6 +176,30 @@
       "expected": 111,
       "tier": "advanced",
       "require_vir": true
+    },
+    {
+      "name": "leaf_no_frame",
+      "expected": 42,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "leaf_four_arguments",
+      "expected": 90,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "leaf_register_pressure",
+      "expected": 164,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "leaf_division_barrier",
+      "expected": 23,
+      "tier": "advanced",
+      "require_vir": true
     }
   ]
 }
