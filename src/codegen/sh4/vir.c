@@ -29,6 +29,8 @@ typedef struct {
     int scratch_base;
     int stack_size;
     int bank_count; /* Callee-saved R8-R12 cache up to 80 frame slots. */
+    int root_slots[SH4_VIR_MAX_VALUES]; /* Root ID -> sized stack allocation */
+    int root_count;
     int block_words[SH4_VIR_MAX_BLOCKS];
     sh4_vir_fixup_t fixups[SH4_VIR_MAX_FIXUPS];
     int fixup_count;
@@ -379,7 +381,13 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
             sc_fail(c, "invalid stack address root");
             return;
         }
-        sh4_vir_address(s, s->stack_root_base + (int) v->addr->slot);
+        int slot = (int) v->addr->slot;
+        if (slot < 0 || slot >= SH4_VIR_MAX_VALUES ||
+            s->root_slots[slot] < 0) {
+            sc_fail(c, "missing allocated SH4 stack object");
+            return;
+        }
+        sh4_vir_address(s, s->root_slots[slot]);
         sc_emit(c, sh4_mov_rr(2, 0));
         break;
     case VIR_OP_NEG:
@@ -507,7 +515,22 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
             return;
         }
         sh4_vir_load(s, effect->address);
-        sc_emit(c, sh4_movl_load(0, 0));
+        switch (effect->result->type) {
+        case VIR_TYPE_I1:
+        case VIR_TYPE_I8:
+            sc_emit(c, 0x6000); /* mov.b @r0,r0, sign-extended */
+            break;
+        case VIR_TYPE_I16:
+            sc_emit(c, 0x6001); /* mov.w @r0,r0, sign-extended */
+            break;
+        case VIR_TYPE_I32:
+        case VIR_TYPE_PTR:
+            sc_emit(c, sh4_movl_load(0, 0));
+            break;
+        default:
+            sc_fail(c, "unsupported SH4 typed load");
+            return;
+        }
         sh4_vir_store_slot(s, effect->result->id);
     } else if (vir_effect_is_store(effect->kind)) {
         if (!effect->address || !effect->stored_value) {
@@ -517,7 +540,22 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
         sh4_vir_load(s, effect->stored_value);
         sc_emit(c, sh4_mov_rr(0, 1));
         sh4_vir_load(s, effect->address);
-        sc_emit(c, sh4_movl_store(1, 0));
+        switch (effect->stored_value->type) {
+        case VIR_TYPE_I1:
+        case VIR_TYPE_I8:
+            sc_emit(c, 0x2010); /* mov.b r1,@r0 */
+            break;
+        case VIR_TYPE_I16:
+            sc_emit(c, 0x2011); /* mov.w r1,@r0 */
+            break;
+        case VIR_TYPE_I32:
+        case VIR_TYPE_PTR:
+            sc_emit(c, sh4_movl_store(1, 0));
+            break;
+        default:
+            sc_fail(c, "unsupported SH4 typed store");
+            return;
+        }
     } else {
         sc_fail(c, "VIR calls or volatile effects not yet supported on SH4");
     }
@@ -635,6 +673,7 @@ static int sh4_vir_compile(const vir_function_t *graph,
 {
     sh4_vir_state_t *s = &sh4_vir_state;
     int highest_root = 0, biggest_phi = 0;
+    int next_local_slot;
 
     if (!graph || !signature || signature->param_count != 0 ||
         signature->result.type != VIR_TYPE_I32 || graph->next_value_id <= 0 ||
@@ -645,6 +684,9 @@ static int sh4_vir_compile(const vir_function_t *graph,
 
     memset(s, 0, sizeof(*s));
     s->value_count = graph->next_value_id;
+    for (int i = 0; i < SH4_VIR_MAX_VALUES; i++)
+        s->root_slots[i] = -1;
+    next_local_slot = s->value_count;
     for (int i = 0; i < SH4_VIR_MAX_BLOCKS; i++)
         s->block_words[i] = -1;
 
@@ -653,16 +695,49 @@ static int sh4_vir_compile(const vir_function_t *graph,
             *error = "too many VIR blocks";
             return -1;
         }
-        for (const vir_value_t *v = b->head; v; v = v->next)
-            if (v->opcode == VIR_OP_STACK_ADDR && v->addr &&
-                (int) v->addr->slot >= highest_root)
-                highest_root = (int) v->addr->slot + 1;
+        for (const vir_value_t *v = b->head; v; v = v->next) {
+            if (v->opcode != VIR_OP_STACK_ADDR)
+                continue;
+            if (!v->addr || v->addr->kind != VIR_ADDRESS_STACK ||
+                v->addr->slot >= SH4_VIR_MAX_VALUES) {
+                *error = "SH4 VIR invalid local stack object";
+                return -1;
+            }
+            int slot = (int) v->addr->slot;
+            if (s->root_slots[slot] >= 0)
+                continue;
+            /* VIR root size is in bytes. Stack storage must not alias the
+             * next local: a one-word-per-array-root slot is incorrect. */
+            unsigned int bytes = v->addr->size;
+            unsigned int alignment = v->addr->alignment;
+            if (!bytes)
+                bytes = 4;
+            if (alignment < 4)
+                alignment = 4;
+            if (alignment > 16 || alignment & (alignment - 1) ||
+                bytes > SH4_VIR_MAX_FRAME) {
+                *error = "unsupported SH4 local size/alignment";
+                return -1;
+            }
+            int align_slots = (int) alignment / 4;
+            next_local_slot = (next_local_slot + align_slots - 1) &
+                              -align_slots;
+            s->root_slots[slot] = next_local_slot;
+            next_local_slot += (int) ((bytes + 3) / 4);
+            if (next_local_slot * 4 > SH4_VIR_MAX_FRAME) {
+                *error = "SH4 local arrays exceed stack frame budget";
+                return -1;
+            }
+            if (slot >= highest_root)
+                highest_root = slot + 1;
+        }
         if (b->param_count > biggest_phi)
             biggest_phi = b->param_count;
     }
 
     s->stack_root_base = s->value_count;
-    s->scratch_base = s->stack_root_base + highest_root;
+    s->root_count = highest_root;
+    s->scratch_base = next_local_slot;
     s->stack_size = (s->scratch_base + biggest_phi) * 4;
     s->stack_size = (s->stack_size + 15) & -16;
     s->bank_count = (s->stack_size - 1) / 64;
