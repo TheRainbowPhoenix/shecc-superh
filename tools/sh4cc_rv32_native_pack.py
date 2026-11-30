@@ -1,118 +1,196 @@
 #!/usr/bin/env python3
-"""EXPERIMENTAL pinned-arena SH4 ET_EXEC ELF -> RuK Toybox EDL.
+"""Strict SH4BE ELF32 ET_EXEC -> relocatable Toybox .edl translator.
 
-This is a RuK test harness, NOT an EX-word hardware installer. The ELF is
-linked at 0x8c800000, and must be loaded at that exact address. A relocation
-section exists to satisfy RuK's EDL loader, but this script does not relocate
-all the absolute code/data references; ASLR and physical-device portability
-are therefore NOT supported. Do not deploy this format as a production EDL.
+Requires a static GNU SH4 link with --emit-relocs. The ELF linker has
+already resolved R_SH_DIR32 addends into 32-bit *in-image* words.
+Convert these allocated SHT_RELA sections to SHT_REL, preserving the
+resolved words. The EDL loader then adjusts EVERY absolute pointer
+by the runtime load-address delta, rather than a single fake anchor.
+No dynamic imports/TLS. Neither this tool nor RuK verifies real firmware.
 """
 import argparse
+import json
 import struct
 from pathlib import Path
 
-BASE = 0x8c800000
-LIMIT = 0x8c8f0000
+BASE = 0x8c800000  # VMA for the linker, NOT the runtime load address
+ARENA = 0xF0000
+R_SH_DIR32 = 1
+R_SH_REL32 = 2
+SHT_REL = 9
+SHT_RELA = 4
+SHF_ALLOC = 2
 
 
-def align(buf, boundary=4):
-    buf.extend(bytes((-len(buf)) % boundary))
-    return len(buf)
+def unpack(data, fmt, pos):
+    size = struct.calcsize(">" + fmt)
+    if pos < 0 or pos + size > len(data):
+        raise ValueError("ELF table outside input")
+    return struct.unpack_from(">" + fmt, data, pos)
 
 
-def build(image):
+def sliced(data, off, size):
+    if off < 0 or size < 0 or off + size > len(data):
+        raise ValueError("ELF section outside input")
+    return data[off:off + size]
+
+
+def align(data):
+    data.extend(bytes((-len(data)) % 4))
+
+
+def build(image, command="shecc-rv", min_headroom=32768):
     raw = bytearray(image)
-    if raw[:7] != b"\x7fELF\x01\x02\x01" or struct.unpack_from(
-            ">HH", raw, 16) != (2, 42):
-        raise ValueError("Expected SH4 ELF32BE ET_EXEC input")
-    entry, phoff, shoff = struct.unpack_from(">III", raw, 24)
-    _, phent, phnum, shent, shnum, shstr = struct.unpack_from(
-        ">HHHHHH", raw, 40)
-    if phent != 32 or shent != 40 or shnum > 500:
-        raise ValueError("Unsupported ELF table dimensions")
-    segments = [struct.unpack_from(">IIIIIIII", raw, phoff+i*32)
+    if (raw[:7] != b"\x7fELF\x01\x02\x01" or
+            unpack(raw, "HH", 16) != (2, 42)):
+        raise ValueError("Expected SH4 ELF32BE ET_EXEC")
+    entry, phoff, shoff = unpack(raw, "III", 24)
+    ehsize, phsize, phnum, shsize, shnum, shstr = unpack(raw, "6H", 40)
+    if ((ehsize, phsize, shsize) != (52, 32, 40) or
+            not 1 <= phnum <= 128 or not 1 <= shnum <= 500 or shstr >= shnum):
+        raise ValueError("Bad ELF32 table dimensions")
+    segments = [unpack(raw, "8I", phoff + i*phsize)
                 for i in range(phnum)]
     if any(p[0] in (2, 3, 7) for p in segments):
-        raise ValueError("Dynamic ELF not supported")
-    loads = [p for p in segments if p[0] == 1]
-    if (not loads or min(p[2] for p in loads) != BASE or
-            max(p[2] + p[5] for p in loads) > LIMIT):
-        raise ValueError("ELF not linked within the pinned RuK arena")
-    sections = [list(struct.unpack_from(">10I", raw, shoff+i*40))
+        raise ValueError("Dynamic ELF/interpreter/TLS unsupported")
+    loads = [p for p in segments if p[0] == 1 and p[5]]
+    if not loads or min(p[2] for p in loads) != BASE:
+        raise ValueError("ELF link base mismatch")
+    if any(p[4] > p[5] or p[2] < BASE or p[2]+p[5] > BASE+ARENA
+           for p in loads):
+        raise ValueError("PT_LOAD exceeds EDL memory arena")
+    high = max(p[2] + p[5] for p in loads)
+    headroom = BASE + ARENA - high
+    if headroom < min_headroom:
+        raise ValueError("EDL image leaves insufficient arena headroom")
+    if not any(p[2] <= entry < p[2]+p[4] and p[6] & 1 for p in loads):
+        raise ValueError("Entry outside file-backed executable section")
+
+    sections = [list(unpack(raw, "10I", shoff + i*shsize))
                 for i in range(shnum)]
-    name_section = sections[shstr]
-    names = bytearray(raw[name_section[4]:
-                          name_section[4] + name_section[5]])
+    string_section = sections[shstr]
+    if string_section[1] != 3:
+        raise ValueError("Missing section name table")
+    names = bytearray(sliced(raw, string_section[4], string_section[5]))
 
-    def section_name(s):
-        return names[s[0]:].split(b"\x00", 1)[0].decode("ascii")
+    def section_name(sec):
+        if sec[0] >= len(names):
+            raise ValueError("Bad section name offset")
+        return names[sec[0]:].split(b"\0", 1)[0].decode("ascii")
 
-    indices = {section_name(s): i for i, s in enumerate(sections)}
-    for key in (".data", ".text", ".symtab", ".strtab", ".shstrtab"):
-        if key not in indices:
-            raise ValueError("Missing " + key)
-    data = sections[indices[".data"]]
-    syms = sections[indices[".symtab"]]
-    strings_section = sections[indices[".strtab"]]
-    if syms[9] != 16:
-        raise ValueError("Invalid ELF32 symbol entries")
-    strings = raw[strings_section[4]:
-                  strings_section[4] + strings_section[5]]
-    entry_symbol = None
-    for i in range(syms[5] // 16):
-        name, value, size, info, other, sec = struct.unpack_from(
-            ">IIIBBH", raw, syms[4] + i*16)
-        if (strings[name:].split(b"\x00", 1)[0] == b"_edl_main" and
-                sec == indices[".text"]):
-            entry_symbol = i
-            break
-    if entry_symbol is None:
-        raise ValueError("EDL entry symbol missing")
-    anchor = None
-    for off in range(0, data[5]-3, 4):
-        pointer = struct.unpack_from(">I", raw, data[4] + off)[0]
-        if BASE <= pointer < LIMIT:
-            anchor = data[3] + off
-            break
-    if anchor is None:
-        raise ValueError("Missing existing .data code pointer")
+    present = {section_name(sec) for sec in sections}
+    if present.intersection((".edl.reloc", ".edl.cmd")):
+        raise ValueError("ELF already has EDL manifest")
+    for required in (".text", ".symtab", ".strtab", ".shstrtab"):
+        if required not in present:
+            raise ValueError("Missing " + required)
+    if (not 1 <= len(command) <= 15 or not command.isascii() or
+            not all(ch.isalnum() or ch in "-_" for ch in command)):
+        raise ValueError("Invalid Toybox command name")
+
+    sites = set()
+    absolute_count = 0
+    relative_count = 0
+    table_count = 0
+    for sec in sections:
+        if sec[1] not in (SHT_REL, SHT_RELA):
+            continue
+        if sec[6] >= shnum or sec[7] >= shnum:
+            raise ValueError("Invalid relocation table links")
+        target = sections[sec[7]]
+        if not target[2] & SHF_ALLOC:
+            continue  # debug information is not loaded
+        symtab = sections[sec[6]]
+        if symtab[1] != 2 or symtab[9] != 16 or symtab[5] % 16:
+            raise ValueError("Invalid relocation symbol table")
+        size = 12 if sec[1] == SHT_RELA else 8
+        if sec[9] != size or sec[5] % size:
+            raise ValueError("Malformed relocations")
+        records = bytearray()
+        for off in range(sec[4], sec[4]+sec[5], size):
+            address, info = unpack(raw, "2I", off)
+            kind = info & 255
+            if kind == 0:
+                continue
+            if kind not in (R_SH_DIR32, R_SH_REL32):
+                raise ValueError("Unsupported allocated R_SH relocation " +
+                                 str(kind))
+            symbol = info >> 8
+            if symbol >= symtab[5] // 16:
+                raise ValueError("Invalid relocation symbol index")
+            *_, shndx = unpack(raw, "IIIBBH",
+                               symtab[4] + 16*symbol)
+            if (not 0 < shndx < shnum or
+                    not sections[shndx][2] & SHF_ALLOC):
+                raise ValueError("Relocation symbol not allocated")
+            if (address & 3 or address in sites or
+                    not target[3] <= address <= target[3]+target[5]-4):
+                raise ValueError("Bad/duplicate relocation site")
+            sites.add(address)
+            fileoff = next((p[1] + address - p[2] for p in loads
+                            if p[2] <= address and address+4 <= p[2]+p[4]),
+                           None)
+            if fileoff is None:
+                raise ValueError("Relocation site not file-backed")
+            word, = unpack(raw, "I", fileoff)
+            if kind == R_SH_DIR32:
+                if not BASE <= word <= high:
+                    raise ValueError("DIR32 pointer escapes linked image")
+                absolute_count += 1
+            else:
+                if not BASE <= ((word+address) & 0xffffffff) <= high:
+                    raise ValueError("REL32 target escapes linked image")
+                relative_count += 1
+            records.extend(struct.pack(">II", address, info))
+        if not records:
+            raise ValueError("Empty allocated relocation section")
+        align(raw)
+        sec[4] = len(raw)
+        sec[5] = len(records)
+        sec[1] = SHT_REL
+        sec[9] = 8
+        raw.extend(records)
+        name = section_name(sec)
+        if name.startswith(".rela."):
+            sec[0] = len(names)
+            names.extend(b".rel." + name[6:].encode("ascii") + b"\0")
+        table_count += 1
+    if absolute_count < 100 or len(sites) > 65536:
+        raise ValueError("Missing/incomplete --emit-relocs or too many relocs")
     align(raw)
-    marker_at = len(raw)
-    raw.extend(struct.pack(">III", 0x45445231, BASE, LIMIT-BASE))
+    marker_offset = len(raw)
+    raw.extend(struct.pack(">III", 0x45445231, BASE, ARENA))
     align(raw)
-    rel_at = len(raw)
-    raw.extend(struct.pack(">II", anchor, (entry_symbol << 8) | 1))
-    align(raw)
-    command_at = len(raw)
+    cmd_offset = len(raw)
     raw.extend(struct.pack(">III", 0x434d4431, 1, 1) +
-               b"shecc-rv".ljust(16, b"\x00") + bytes((24-1)*16))
-    for name in (b".edl.reloc", b".rel.data", b".edl.cmd"):
-        names.extend(name + b"\x00")
+               command.encode("ascii").ljust(16, b"\0") +
+               bytes(23*16))
+    for name in (".edl.reloc", ".edl.cmd"):
+        names.extend(name.encode("ascii") + b"\0")
     align(raw)
-    names_at = len(raw)
+    strings_offset = len(raw)
     raw.extend(names)
-    sections[shstr][4] = names_at
-    sections[shstr][5] = len(names)
-
-    def name_index(name):
-        return names.index(name.encode("ascii") + b"\x00")
-
-    sections.extend((
-        [name_index(".edl.reloc"), 1, 0, 0, marker_at, 12, 0, 0, 4, 0],
-        [name_index(".rel.data"), 9, 0, 0, rel_at, 8,
-         indices[".symtab"], indices[".data"], 4, 8],
-        [name_index(".edl.cmd"), 1, 0, 0, command_at, 12+24*16, 0, 0, 4, 0],
-    ))
+    sections[shstr][4:6] = strings_offset, len(names)
+    for name, offset, size in ((".edl.reloc", marker_offset, 12),
+                               (".edl.cmd", cmd_offset, 12+24*16)):
+        sections.append([names.index(name.encode()+b"\0"), 1, 0, 0,
+                         offset, size, 0, 0, 4, 0])
     align(raw)
-    updated_section_off = len(raw)
-    for section in sections:
-        raw.extend(struct.pack(">10I", *section))
-    struct.pack_into(">I", raw, 32, updated_section_off)
+    section_offset = len(raw)
+    for sec in sections:
+        raw.extend(struct.pack(">10I", *sec))
+    struct.pack_into(">I", raw, 32, section_offset)
     struct.pack_into(">H", raw, 48, len(sections))
     return bytes(raw), {
-        "entry": hex(entry),
-        "linked_ram_bytes": max(p[2]+p[5] for p in loads)-BASE,
+        "relocatable": True,
+        "code_entry_linked": hex(entry),
         "edl_bytes": len(raw),
+        "loaded_bytes": high-BASE,
+        "arena_bytes": ARENA,
+        "arena_headroom": headroom,
+        "dir32_relocations": absolute_count,
+        "rel32_relocations": relative_count,
+        "relocation_sections": table_count,
     }
 
 
@@ -120,10 +198,15 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("source", type=Path)
     cli.add_argument("output", type=Path)
+    cli.add_argument("--command", default="shecc-rv")
+    cli.add_argument("--report", type=Path)
     args = cli.parse_args()
-    output, report = build(args.source.read_bytes())
-    args.output.write_bytes(output)
-    print(report)
+    payload, report = build(args.source.read_bytes(), command=args.command)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_bytes(payload)
+    if args.report:
+        args.report.write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, sort_keys=True))
 
 
 if __name__ == "__main__":
