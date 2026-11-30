@@ -66,6 +66,8 @@ typedef struct {
     int pending_t_block;
     bool pending_t_true;
     const vir_value_t *t_root;
+    const vir_value_t *last_emitted_value;
+    int last_emitted_word;
     bool t_invert;
     bool t_materialize;
     unsigned char t_skip[SH4_VIR_MAX_VALUES];
@@ -789,8 +791,30 @@ static bool sh4_vir_emit_compare(sh4_vir_state_t *s, const vir_value_t *v)
 
 static void sh4_vir_compare_value(sh4_vir_state_t *s, const vir_value_t *v)
 {
-    bool t_true = sh4_vir_emit_compare(s, v);
     bool branch_root = s->t_root == v;
+    bool t_true;
+    /* Fuse a countdown's final ADD #-1 and zero test into DT.
+     * Only the immediately preceding emitted SSA definition qualifies;
+     * no intervening code, pool data, labels or T consumer is moved.
+     */
+    const vir_value_t *dec = s->last_emitted_value;
+    if (branch_root && v->opcode == VIR_OP_EQ && dec &&
+        (dec == v->op0 || dec == v->op1) &&
+        (dec->opcode == VIR_OP_SUB || dec->opcode == VIR_OP_ADD) &&
+        dec->op1 && dec->op1->opcode == VIR_OP_CONST &&
+        (uint32_t) dec->op1->constant ==
+            (dec->opcode == VIR_OP_SUB ? 1u : 0xffffffffu) &&
+        (dec == v->op0 ? v->op1 : v->op0)->opcode == VIR_OP_CONST &&
+        (dec == v->op0 ? v->op1 : v->op0)->constant == 0 &&
+        s->fast_value[dec->id] && s->last_emitted_word == s->code.length - 1 &&
+        s->code.words[s->last_emitted_word] ==
+            sh4_add_imm8(s->fast_value[dec->id], -1)) {
+        s->code.words[s->last_emitted_word] =
+            (uint16_t) (0x4010u | (s->fast_value[dec->id] << 8));
+        t_true = true;
+    } else {
+        t_true = sh4_vir_emit_compare(s, v);
+    }
     if (branch_root) {
         s->pending_t_block = v->block->id;
         s->pending_t_true = t_true != s->t_invert;
@@ -1601,6 +1625,8 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block,
     s->layout_fallthrough = false;
     s->block_words[block->id] = c->length;
     s->pending_t_block = -1;
+    s->last_emitted_value = NULL;
+    s->last_emitted_word = -1;
     sh4_vir_prepare_t(s, block);
     int slot_floor = c->length, slot_end = c->length;
 
@@ -1611,12 +1637,19 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block,
         bool straight;
         if (v && (!e || v->order <= e->order)) {
             straight = sh4_vir_preserves_t(v) || sh4_vir_is_compare(v);
+            const vir_value_t *emitted = v;
             sh4_vir_value(s, v);
+            if (c->length != start) {
+                s->last_emitted_value = emitted;
+                s->last_emitted_word = c->length - 1;
+            }
             v = v->next;
         } else {
             straight = vir_effect_is_load(e->kind) ||
                        vir_effect_is_store(e->kind);
             sh4_vir_effect(s, e);
+            if (c->length != start)
+                s->last_emitted_value = NULL;
             e = e->next;
         }
         if (c->length != start) {
