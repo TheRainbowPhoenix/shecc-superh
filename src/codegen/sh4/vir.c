@@ -879,6 +879,27 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
         return;
     }
 
+    if (dest && (v->opcode == VIR_OP_SEXT || v->opcode == VIR_OP_ZEXT ||
+                 v->opcode == VIR_OP_TRUNC)) {
+        vir_type_t narrow = v->opcode == VIR_OP_TRUNC ? v->type : v->op0->type;
+        int bits = vir_integer_type_width(narrow);
+        if (bits == 8 || bits == 16 || bits == 32 || bits == 0) {
+            int source = s->fast_value[v->op0->id];
+            if (!source) {
+                sh4_vir_load_to(s, v->op0, dest);
+                source = dest;
+            }
+            if (bits == 8 || bits == 16) {
+                uint16_t op = v->opcode == VIR_OP_SEXT ? 0x600eu : 0x600cu;
+                sc_emit(c, (uint16_t) (op | (bits == 16) |
+                                      (dest << 8) | (source << 4)));
+            } else {
+                sh4_vir_move(c, source, dest);
+            }
+            return;
+        }
+    }
+
     switch (v->opcode) {
     case VIR_OP_CONST:
         sh4_vir_const(s, (uint32_t) v->constant);
@@ -972,50 +993,94 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
     case VIR_OP_PTRADD:
         if (sh4_vir_binary_immediate(s, v))
             break;
-        sh4_vir_load(s, v->op0);
-        sc_emit(c, sh4_mov_rr(0, 1));
-        sh4_vir_load(s, v->op1);
-        switch (v->opcode) {
-        case VIR_OP_ADD:
-        case VIR_OP_PTRADD:
-            sc_emit(c, sh4_add_rr(1, 0));
-            break;
-        case VIR_OP_SUB:
-            sc_binary(c, '-');
-            break;
-        case VIR_OP_MUL:
-            sc_binary(c, '*');
-            break;
-        case VIR_OP_SDIV:
-        case VIR_OP_UDIV:
-        case VIR_OP_SREM:
-        case VIR_OP_UREM:
-            sc_emit(c, sh4_mov_rr(1, 4));
-            sc_emit(c, sh4_mov_rr(0, 5));
+        if (v->opcode == VIR_OP_SDIV || v->opcode == VIR_OP_UDIV ||
+            v->opcode == VIR_OP_SREM || v->opcode == VIR_OP_UREM) {
+            sh4_vir_load_to(s, v->op0, 4);
+            sh4_vir_load_to(s, v->op1, 5);
             sh4_vir_divide(c, v->opcode);
             break;
-        case VIR_OP_BITAND:
-            sc_binary(c, '&');
-            break;
-        case VIR_OP_BITOR:
-            sc_binary(c, '|');
-            break;
-        case VIR_OP_BITXOR:
-            sc_binary(c, '^');
-            break;
-        case VIR_OP_SHL:
-        case VIR_OP_ASHR:
-        case VIR_OP_LSHR:
-            /* SHAD is signed, SHLD logical; negative counts shift right. The
-             * two-operand SH4 form operates on R1 and returns it in R0.
-             */
-            if (v->opcode != VIR_OP_SHL)
-                sc_emit(c, 0x600b); /* neg r0,r0 */
-            sc_emit(c, v->opcode == VIR_OP_ASHR ? 0x410c : 0x410d);
-            sc_emit(c, sh4_mov_rr(1, 0));
-            break;
-        default:
-            break;
+        }
+
+        /* SH4 integer ALU instructions operate on arbitrary GPRs. The
+         * closed interference intervals guarantee that an allocated
+         * result cannot clobber either live input; spills use R0/R1.
+         */
+        {
+            int lhs = s->fast_value[v->op0->id];
+            int rhs = s->fast_value[v->op1->id];
+            int result = dest;
+            if (v->opcode == VIR_OP_MUL) {
+                if (!lhs) {
+                    sh4_vir_load_to(s, v->op0, 0);
+                    lhs = 0;
+                }
+                if (!rhs) {
+                    sh4_vir_load_to(s, v->op1, 1);
+                    rhs = 1;
+                }
+                /* Low 32 bits are identical for signed/unsigned multiply. */
+                sc_emit(c, (uint16_t) (0x0007u | (lhs << 8) | (rhs << 4)));
+                sc_emit(c, (uint16_t) (0x001au | (result << 8)));
+            } else {
+                sh4_vir_load_to(s, v->op0, result);
+                uint16_t op;
+                if (v->opcode == VIR_OP_SHL || v->opcode == VIR_OP_ASHR ||
+                    v->opcode == VIR_OP_LSHR) {
+                    /* Counts of 1, 2, 8 and 16 have native immediate
+                     * logical shifts. Other counts use SHAD/SHLD.
+                     */
+                    uint32_t count = v->op1->opcode == VIR_OP_CONST ?
+                                     (uint32_t) v->op1->constant : 32u;
+                    uint16_t fixed = 0;
+                    if (v->opcode == VIR_OP_ASHR && count == 1)
+                        fixed = 0x4021u;
+                    else if (v->opcode != VIR_OP_ASHR) {
+                        bool right = v->opcode == VIR_OP_LSHR;
+                        if (count == 1) fixed = 0x4000u;
+                        if (count == 2) fixed = 0x4008u;
+                        if (count == 8) fixed = 0x4018u;
+                        if (count == 16) fixed = 0x4028u;
+                        if (fixed && right) fixed |= 1u;
+                    }
+                    if (fixed) {
+                        sc_emit(c, (uint16_t) (fixed | (result << 8)));
+                    } else if (count != 0) {
+                        if (v->opcode == VIR_OP_SHL) {
+                            if (!rhs) {
+                                sh4_vir_load_to(s, v->op1, 1);
+                                rhs = 1;
+                            }
+                        } else {
+                            if (count <= 31u)
+                                sc_emit(c, sh4_mov_imm8(1, -(int) count));
+                            else if (rhs)
+                                sc_emit(c, (uint16_t) (0x610bu | (rhs << 4)));
+                            else {
+                                sh4_vir_load_to(s, v->op1, 1);
+                                sc_emit(c, 0x611b); /* neg r1,r1 */
+                            }
+                            rhs = 1;
+                        }
+                        op = v->opcode == VIR_OP_ASHR ? 0x400cu : 0x400du;
+                        sc_emit(c, (uint16_t) (op | (result << 8) | (rhs << 4)));
+                    }
+                } else {
+                    if (!rhs) {
+                        sh4_vir_load_to(s, v->op1, 1);
+                        rhs = 1;
+                    }
+                    switch (v->opcode) {
+                    case VIR_OP_SUB: op = 0x3008u; break;
+                    case VIR_OP_BITAND: op = 0x2009u; break;
+                    case VIR_OP_BITOR: op = 0x200bu; break;
+                    case VIR_OP_BITXOR: op = 0x200au; break;
+                    default: op = 0x300cu; break; /* ADD/PTRADD */
+                    }
+                    sc_emit(c, (uint16_t) (op | (result << 8) | (rhs << 4)));
+                }
+            }
+            if (dest)
+                return;
         }
         break;
     default:
