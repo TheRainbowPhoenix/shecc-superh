@@ -30,6 +30,12 @@ jobs:
           repository: TheRainbowPhoenix/RuK
           ref: 64994e99e96bc6cca59f28d30eddc800f3b51d5e
           path: dependencies/ruk
+      - name: Install native host compiler, Python and Make in SH4 cross-toolchain image
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq gcc make python3
       - name: Build original shecc frontend and RV32 backend on host
         shell: bash
         run: |
