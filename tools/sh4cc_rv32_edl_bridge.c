@@ -408,9 +408,11 @@ int _unlink(const char *p)
 }
 int edl_main(const uint32_t *api)
 {
-    shl = api;
-    if (!api || api[23] != 0x53484c31u || api[24] != 1u)
+    if (!api || api[0] != 0x45444c31u || api[1] != 1u ||
+        api[2] < 39u * 4u || api[23] != 0x53484c31u ||
+        api[24] != 1u)
         return 2;
+    shl = api;
     /* SHL1 extends EDL1: words 17..20 give arena and native stack bounds.
      * Protect the stack from this large resident compiler's static image. */
     uintptr_t arena_start = (uintptr_t) api[17];
