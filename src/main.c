@@ -567,6 +567,10 @@ int main(int argc, char *argv[])
         /* Globals must have concrete offsets before VIR GLOBAL_ADDR is
          * selected into PC-relative SH4 EDL addresses. */
         vir_frontend_layout_globals();
+        vir_function_t *global_graph =
+            (vir_function_t *) vir_frontend_function(GLOBAL_FUNC);
+        if (global_graph)
+            vir_frontend_optimize(global_graph);
         main_func = find_func("main");
         graph = vir_frontend_function(main_func);
         signature = vir_frontend_signature(main_func);
