@@ -371,42 +371,51 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
     u = (uint32_t) v->op1->constant;
     signed_value = (int32_t) u;
 
-    /* C signed division truncates toward zero, not negative infinity. For a
-     * positive power-of-two divisor d <= 128:
-     *
-     *   quotient = (x + (x < 0 ? d-1 : 0)) >> log2(d).
-     *   remainder = x - (quotient << log2(d)).
-     *
-     * Biasing negative x before SHAD avoids its floor-division rounding,
-     * including INT_MIN. No 32-iteration software divide or FPU is needed.
-     * Restrict d<=128 so the bias fits a single SH4 ADD #imm8.
+    /* Signed division truncates toward zero. Use unsigned divisor
+     * magnitude (including INT_MIN) and restore the quotient sign.
      */
-    if ((v->opcode == VIR_OP_SDIV || v->opcode == VIR_OP_SREM) && u &&
-        u <= 128u && !(u & (u - 1))) {
+    uint32_t magnitude = signed_value < 0 ? 0u - u : u;
+    if ((v->opcode == VIR_OP_SDIV || v->opcode == VIR_OP_SREM) && magnitude &&
+        !(magnitude & (magnitude - 1))) {
         int bits = 0;
-        for (uint32_t x = u; x > 1; x >>= 1)
+        for (uint32_t x = magnitude; x > 1; x >>= 1)
             bits++;
-        if (u == 1) {
-            if (v->opcode == VIR_OP_SDIV)
+        if (magnitude == 1) {
+            if (v->opcode == VIR_OP_SDIV) {
                 sh4_vir_load(s, v->op0);
-            else
+                if (signed_value < 0)
+                    sc_emit(c, 0x600b); /* neg r0,r0 */
+            } else {
                 sc_emit(c, sh4_mov_imm8(0, 0));
+            }
             return true;
         }
         sh4_vir_load(s, v->op0);
         if (v->opcode == VIR_OP_SREM)
-            sc_emit(c, sh4_mov_rr(0, 3));     /* save original dividend */
-        sc_emit(c, 0x4011);                   /* cmp/pz r0 */
-        int nonnegative = sc_emit(c, 0x8900); /* bt no-bias */
-        sc_emit(c, sh4_add_imm8(0, (int) u - 1));
-        sh4_vir_patch8(c, nonnegative, 0x8900, c->length);
+            sc_emit(c, sh4_mov_rr(0, 3)); /* save original dividend */
+        if (magnitude <= 128u) {
+            sc_emit(c, 0x4011);                   /* cmp/pz r0 */
+            int nonnegative = sc_emit(c, 0x8900); /* bt no-bias */
+            sc_emit(c, sh4_add_imm8(0, (int) magnitude - 1));
+            sh4_vir_patch8(c, nonnegative, 0x8900, c->length);
+        } else {
+            /* Bias = sign mask logically shifted right by 32-bits. */
+            sc_emit(c, sh4_mov_rr(0, 2));
+            sc_emit(c, sh4_mov_imm8(1, -31));
+            sc_emit(c, 0x421c); /* shad r1,r2 */
+            sc_emit(c, sh4_mov_imm8(1, bits - 32));
+            sc_emit(c, 0x421d); /* shld r1,r2 */
+            sc_emit(c, sh4_add_rr(2, 0));
+        }
         sc_emit(c, sh4_mov_imm8(1, -bits));
-        sc_emit(c, 0x401c); /* shad r1,r0: signed right shift */
+        sc_emit(c, 0x401c); /* shad r1,r0 */
         if (v->opcode == VIR_OP_SREM) {
             sc_emit(c, sh4_mov_imm8(1, bits));
-            sc_emit(c, 0x401c);           /* shad r1,r0: quotient << bits */
-            sc_emit(c, 0x600b);           /* neg r0,r0 */
-            sc_emit(c, sh4_add_rr(3, 0)); /* remainder = x - q*d */
+            sc_emit(c, 0x401c);          /* quotient << bits */
+            sc_emit(c, 0x600b);          /* neg r0,r0 */
+            sc_emit(c, sh4_add_rr(3, 0)); /* x - q*|d| */
+        } else if (signed_value < 0) {
+            sc_emit(c, 0x600b); /* negative divisor */
         }
         return true;
     }
@@ -436,9 +445,66 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
             sc_emit(c, 0x4001); /* shlr r0 */
         return true;
     }
-    if (u && u <= 256 && !(u & (u - 1)) && v->opcode == VIR_OP_UREM) {
+    if (u && !(u & (u - 1)) && v->opcode == VIR_OP_UREM) {
         sh4_vir_load(s, v->op0);
-        sc_emit(c, (uint16_t) (0xc900u | (u - 1))); /* and #mask,r0 */
+        if (u <= 256u) {
+            sc_emit(c, (uint16_t) (0xc900u | (u - 1))); /* and #mask,r0 */
+        } else {
+            int bits = 0;
+            for (uint32_t x = u; x > 1; x >>= 1)
+                bits++;
+            sc_emit(c, sh4_mov_imm8(1, 32 - bits));
+            sc_emit(c, 0x401d); /* shld r1,r0: discard high bits */
+            sc_emit(c, sh4_mov_imm8(1, bits - 32));
+            sc_emit(c, 0x401d); /* shld r1,r0: restore low bits */
+        }
+        return true;
+    }
+
+    /* For non-powers of two, floor(2^32 / d) equals UINT32_MAX / d.
+     * The high product underestimates the quotient by at most one;
+     * a remainder comparison corrects it. All temporaries are
+     * caller-clobbered; MACH/MACL and T are dead across VIR values.
+     * No 64-bit host division or runtime helper is needed.
+     */
+    if (v->opcode == VIR_OP_SDIV || v->opcode == VIR_OP_SREM ||
+        v->opcode == VIR_OP_UDIV || v->opcode == VIR_OP_UREM) {
+        bool is_signed = v->opcode == VIR_OP_SDIV || v->opcode == VIR_OP_SREM;
+        bool is_rem = v->opcode == VIR_OP_SREM || v->opcode == VIR_OP_UREM;
+        uint32_t divisor = is_signed ? magnitude : u;
+        if (divisor <= 1 || !(divisor & (divisor - 1)))
+            return false;
+        sh4_vir_load(s, v->op0);
+        if (is_signed) {
+            sc_emit(c, sh4_mov_rr(0, 5)); /* save dividend sign */
+            sc_emit(c, 0x4011);           /* cmp/pz r0 */
+            int positive = sc_emit(c, 0x8900);
+            sc_emit(c, 0x600b); /* magnitude, including INT_MIN */
+            sh4_vir_patch8(c, positive, 0x8900, c->length);
+        }
+        sc_emit(c, sh4_mov_rr(0, 4)); /* numerator magnitude */
+        sh4_vir_const(s, 0xffffffffu / divisor);
+        sc_emit(c, 0x3405); /* dmulu.l r0,r4 */
+        sc_emit(c, 0x030a); /* sts mach,r3: approximate quotient */
+        sh4_vir_const(s, divisor);
+        sc_emit(c, 0x0307); /* mul.l r0,r3 */
+        sc_emit(c, 0x021a); /* sts macl,r2 */
+        sc_emit(c, 0x3428); /* sub r2,r4: approximate remainder */
+        sc_emit(c, 0x3402); /* cmp/hs r0,r4 */
+        int corrected = sc_emit(c, 0x8b00); /* bf already correct */
+        if (is_rem)
+            sc_emit(c, 0x3408); /* sub r0,r4 */
+        else
+            sc_emit(c, sh4_add_imm8(3, 1));
+        sh4_vir_patch8(c, corrected, 0x8b00, c->length);
+        sc_emit(c, sh4_mov_rr(is_rem ? 4 : 3, 0));
+        if (is_signed) {
+            sc_emit(c, 0x4511); /* cmp/pz r5 */
+            uint16_t skip_op = !is_rem && signed_value < 0 ? 0x8b00 : 0x8900;
+            int same_sign = sc_emit(c, skip_op);
+            sc_emit(c, 0x600b);
+            sh4_vir_patch8(c, same_sign, skip_op, c->length);
+        }
         return true;
     }
     if (v->opcode == VIR_OP_ADD || v->opcode == VIR_OP_SUB) {
