@@ -56,6 +56,7 @@ typedef struct {
     sh4_vir_fixup_t fixups[SH4_VIR_MAX_FIXUPS];
     int fixup_count;
     int save_pr;
+    int pending_t_block; /* A terminal VIR comparison already sets SH4 T. */
     sh4_vir_function_t functions[SH4_VIR_MAX_FUNCS];
     int function_count;
     sh4_vir_callfix_t callfix[SH4_VIR_MAX_CALLS];
@@ -482,6 +483,38 @@ static void sh4_vir_image_address(sh4_vir_state_t *s, int byte_offset)
     s->globalfix[s->global_count++].byte_offset = byte_offset;
 }
 
+/* Compare/branch fusion: a comparison whose only SSA use is the
+ * terminator does not need MOVT, a memory spill, a reload or TST. Keep the
+ * condition directly in SH4's T flag and consume it with BT before any
+ * subsequent edge-copy instructions can overwrite T. No value needed on a
+ * successor or by another instruction is eligible.
+ */
+static bool sh4_vir_terminal_compare(sh4_vir_state_t *s,
+                                     const vir_value_t *v)
+{
+    const vir_block_t *b = v->block;
+    if (!b || b->terminator != VIR_TERM_BRANCH ||
+        b->branch_condition != v || b->tail != v ||
+        !v->uses || v->uses->next ||
+        v->uses->kind != VIR_USE_BRANCH ||
+        (b->last_effect && b->last_effect->order > v->order) ||
+        (v->opcode != VIR_OP_EQ && v->opcode != VIR_OP_SLT &&
+         v->opcode != VIR_OP_ULT))
+        return false;
+    sh4cc_compiler *c = &s->code;
+    sh4_vir_load(s, v->op0);
+    if (v->opcode == VIR_OP_EQ && sh4_vir_inline_constant(v->op1)) {
+        sc_emit(c, (uint16_t)(0x8800u | ((uint32_t)v->op1->constant & 255u)));
+    } else {
+        sc_emit(c, sh4_mov_rr(0, 1));
+        sh4_vir_load(s, v->op1);
+        sc_emit(c, v->opcode == VIR_OP_EQ ? 0x3100 :
+                       v->opcode == VIR_OP_SLT ? 0x3017 : 0x3016);
+    }
+    s->pending_t_block = b->id;
+    return true;
+}
+
 /* Materialize SSA integer values and spill at each definition. */
 static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
 {
@@ -498,6 +531,8 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
         v->opcode == VIR_OP_LOAD || v->opcode == VIR_OP_CALL)
         return;
     if (sh4_vir_inline_constant(v))
+        return;
+    if (sh4_vir_terminal_compare(s, v))
         return;
 
     switch (v->opcode) {
@@ -795,6 +830,7 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
         return;
     }
     s->block_words[block->id] = c->length;
+    s->pending_t_block = -1;
 
     /* VIR values and side-effect records share order within one block. */
     while (v || e) {
@@ -827,8 +863,13 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
             sc_fail(c, "VIR branch lacks condition or successors");
             return;
         }
-        sh4_vir_load(s, block->branch_condition);
-        false_here = sc_if_false(c);
+        if (s->pending_t_block == block->id) {
+            sc_emit(c, 0x8901); /* BT +1: T=1 skips false BRA+NOP */
+            false_here = sc_bra(c, -1);
+        } else {
+            sh4_vir_load(s, block->branch_condition);
+            false_here = sc_if_false(c);
+        }
         sh4_vir_jump(s, block->true_edge);
         sc_patch(c, false_here, c->length);
         sh4_vir_jump(s, block->false_edge);
