@@ -61,6 +61,7 @@ typedef struct {
     int root_count;
     int block_words[SH4_VIR_MAX_BLOCKS];
     unsigned char switch_kind[SH4_VIR_MAX_BLOCKS]; /* head=1, skipped=2 */
+    int switch_selector[SH4_VIR_MAX_BLOCKS];
     sh4_vir_fixup_t fixups[SH4_VIR_MAX_FIXUPS];
     int fixup_count;
     int save_pr;
@@ -160,12 +161,34 @@ static void sh4_vir_store_slot(sh4_vir_state_t *s, int slot)
     sc_emit(c, sh4_movl_store(0, 2));
 }
 
-static void sh4_vir_store_value(sh4_vir_state_t *s, int id)
+static void sh4_vir_move(sh4cc_compiler *c, int from, int to)
+{
+    if (from != to)
+        sc_emit(c, sh4_mov_rr(from, to));
+}
+
+static void sh4_vir_store_reg(sh4_vir_state_t *s, int slot, int reg)
+{
+    if (slot >= 0 && slot < 16) {
+        sc_emit(&s->code, (uint16_t) (0x1e00u | (reg << 4) | slot));
+    } else {
+        /* R2 is exclusively address scratch; callers use other registers. */
+        sh4_vir_address(s, slot);
+        sc_emit(&s->code, sh4_movl_store(reg, 2));
+    }
+}
+
+static void sh4_vir_store_from(sh4_vir_state_t *s, int id, int reg)
 {
     if (s->fast_value[id])
-        sc_emit(&s->code, sh4_mov_rr(0, s->fast_value[id]));
+        sh4_vir_move(&s->code, reg, s->fast_value[id]);
     else
-        sh4_vir_store_slot(s, s->spill_slot[id]);
+        sh4_vir_store_reg(s, s->spill_slot[id], reg);
+}
+
+static void sh4_vir_store_value(sh4_vir_state_t *s, int id)
+{
+    sh4_vir_store_from(s, id, 0);
 }
 
 /* Signed 8-bit constants can be materialized in one SH4 instruction. */
@@ -252,21 +275,37 @@ static void sh4_vir_const(sh4_vir_state_t *s, uint32_t value)
     s->pool_indices[s->pool_use_count++] = (unsigned char) index;
 }
 
-static void sh4_vir_load(sh4_vir_state_t *s, const vir_value_t *value)
+static void sh4_vir_load_reg(sh4_vir_state_t *s, int slot, int reg)
+{
+    if (slot >= 0 && slot < 16) {
+        sc_emit(&s->code, (uint16_t) (0x50e0u | (reg << 8) | slot));
+    } else {
+        sh4_vir_address(s, slot);
+        sc_emit(&s->code, sh4_movl_load(2, reg));
+    }
+}
+
+static void sh4_vir_load_to(sh4_vir_state_t *s, const vir_value_t *value,
+                            int reg)
 {
     if (!value || value->id < 0 || value->id >= s->value_count) {
         sc_fail(&s->code, "invalid VIR SSA operand");
         return;
     }
     if (sh4_vir_inline_constant(value)) {
-        sh4_vir_const(s, (uint32_t) value->constant);
+        sc_emit(&s->code, sh4_mov_imm8(reg, (int) (int32_t) value->constant));
         return;
     }
     if (s->fast_value[value->id]) {
-        sc_emit(&s->code, sh4_mov_rr(s->fast_value[value->id], 0));
+        sh4_vir_move(&s->code, s->fast_value[value->id], reg);
         return;
     }
-    sh4_vir_load_slot(s, s->spill_slot[value->id]);
+    sh4_vir_load_reg(s, s->spill_slot[value->id], reg);
+}
+
+static void sh4_vir_load(sh4_vir_state_t *s, const vir_value_t *value)
+{
+    sh4_vir_load_to(s, value, 0);
 }
 
 static void sh4_vir_prologue(sh4_vir_state_t *s)
@@ -810,10 +849,12 @@ static void sh4_vir_compare_value(sh4_vir_state_t *s, const vir_value_t *v)
         s->pending_t_true = t_true != s->t_invert;
     }
     if (!branch_root || s->t_materialize) {
-        sc_emit(&s->code, 0x0029); /* movt r0; T unchanged */
+        int reg = t_true ? s->fast_value[v->id] : 0;
+        sc_emit(&s->code, (uint16_t) (0x0029u | (reg << 8)));
         if (!t_true)
             sc_emit(&s->code, 0xca01); /* xor #1,r0; T unchanged */
-        sh4_vir_store_value(s, v->id);
+        if (!reg)
+            sh4_vir_store_value(s, v->id);
     }
 }
 
@@ -838,6 +879,38 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
         return;
     if (sh4_vir_is_compare(v)) {
         sh4_vir_compare_value(s, v);
+        return;
+    }
+
+    /* Direct destination for immediate addition and unary register forms.
+     * Closed liveness intervals forbid overwriting a distinct live operand.
+     */
+    int dest = s->fast_value[v->id];
+    if (dest && (v->opcode == VIR_OP_ADD || v->opcode == VIR_OP_SUB ||
+                 v->opcode == VIR_OP_PTRADD) &&
+        v->op1->opcode == VIR_OP_CONST) {
+        int64_t delta = (int32_t) (uint32_t) v->op1->constant;
+        if (v->opcode == VIR_OP_SUB)
+            delta = -delta;
+        if (delta >= -128 && delta <= 127) {
+            sh4_vir_load_to(s, v->op0, dest);
+            if (delta)
+                sc_emit(c, sh4_add_imm8(dest, (int) delta));
+            return;
+        }
+    }
+    if (dest && (v->opcode == VIR_OP_NEG || v->opcode == VIR_OP_BITNOT ||
+                 v->opcode == VIR_OP_PTRTOINT || v->opcode == VIR_OP_INTTOPTR)) {
+        int source = s->fast_value[v->op0->id];
+        if (!source) {
+            sh4_vir_load_to(s, v->op0, dest);
+            source = dest;
+        }
+        if (v->opcode == VIR_OP_NEG || v->opcode == VIR_OP_BITNOT)
+            sc_emit(c, (uint16_t) ((v->opcode == VIR_OP_NEG ? 0x600bu : 0x6007u) |
+                                  (dest << 8) | (source << 4)));
+        else
+            sh4_vir_move(c, source, dest);
         return;
     }
 
@@ -1022,43 +1095,52 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
             sc_fail(c, "malformed VIR load effect");
             return;
         }
-        sh4_vir_load(s, effect->address);
+        int addr = s->fast_value[effect->address->id];
+        int dest = s->fast_value[effect->result->id];
+        if (!addr)
+            sh4_vir_load(s, effect->address);
         switch (effect->result->type) {
         case VIR_TYPE_I1:
         case VIR_TYPE_I8:
-            sc_emit(c, 0x6000); /* mov.b @r0,r0, sign-extended */
+            sc_emit(c, (uint16_t) (0x6000u | (dest << 8) | (addr << 4)));
             break;
         case VIR_TYPE_I16:
-            sc_emit(c, 0x6001); /* mov.w @r0,r0, sign-extended */
+            sc_emit(c, (uint16_t) (0x6001u | (dest << 8) | (addr << 4)));
             break;
         case VIR_TYPE_I32:
         case VIR_TYPE_PTR:
-            sc_emit(c, sh4_movl_load(0, 0));
+            sc_emit(c, sh4_movl_load(addr, dest));
             break;
         default:
             sc_fail(c, "unsupported SH4 typed load");
             return;
         }
-        sh4_vir_store_value(s, effect->result->id);
+        if (!dest)
+            sh4_vir_store_value(s, effect->result->id);
     } else if (vir_effect_is_store(effect->kind)) {
         if (!effect->address || !effect->stored_value) {
             sc_fail(c, "malformed VIR store effect");
             return;
         }
-        sh4_vir_load(s, effect->stored_value);
-        sc_emit(c, sh4_mov_rr(0, 1));
-        sh4_vir_load(s, effect->address);
+        int src = s->fast_value[effect->stored_value->id];
+        int addr = s->fast_value[effect->address->id];
+        if (!src) {
+            sh4_vir_load_to(s, effect->stored_value, 1);
+            src = 1;
+        }
+        if (!addr)
+            sh4_vir_load(s, effect->address);
         switch (effect->stored_value->type) {
         case VIR_TYPE_I1:
         case VIR_TYPE_I8:
-            sc_emit(c, 0x2010); /* mov.b r1,@r0 */
+            sc_emit(c, (uint16_t) (0x2000u | (addr << 8) | (src << 4)));
             break;
         case VIR_TYPE_I16:
-            sc_emit(c, 0x2011); /* mov.w r1,@r0 */
+            sc_emit(c, (uint16_t) (0x2001u | (addr << 8) | (src << 4)));
             break;
         case VIR_TYPE_I32:
         case VIR_TYPE_PTR:
-            sc_emit(c, sh4_movl_store(1, 0));
+            sc_emit(c, sh4_movl_store(src, addr));
             break;
         default:
             sc_fail(c, "unsupported SH4 typed store");
@@ -1077,8 +1159,7 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
                 sc_fail(c, "unsupported SH4 argument type");
                 return;
             }
-            sh4_vir_load(s, effect->args[i]);
-            sc_emit(c, sh4_mov_rr(0, 4 + i));
+            sh4_vir_load_to(s, effect->args[i], 4 + i);
         }
         /* BSR writes PR, not the argument registers. The final argument
          * move is independent of PR and visible to the callee on entry.
@@ -1111,8 +1192,13 @@ static void sh4_vir_edge_copies(sh4_vir_state_t *s, const vir_edge_t *edge)
         sc_fail(&s->code, "too many VIR edge arguments");
         return;
     }
-    for (int i = 0; i < edge->arg_count; i++) {
-        sh4_vir_load(s, edge->args[i]);
+    param = edge->to->params;
+    for (int i = 0; i < edge->arg_count && param; i++, param = param->param_next) {
+        const vir_value_t *arg = edge->args[i];
+        if (!sh4_vir_inline_constant(arg) && s->fast_value[arg->id] &&
+            s->fast_value[arg->id] == s->fast_value[param->id])
+            continue;
+        sh4_vir_load(s, arg);
         sh4_vir_store_slot(s, s->scratch_base + i);
     }
 
@@ -1122,8 +1208,12 @@ static void sh4_vir_edge_copies(sh4_vir_state_t *s, const vir_edge_t *edge)
             sc_fail(&s->code, "VIR edge and block argument count mismatch");
             return;
         }
-        sh4_vir_load_slot(s, s->scratch_base + i);
-        sh4_vir_store_value(s, param->id);
+        const vir_value_t *arg = edge->args[i];
+        if (sh4_vir_inline_constant(arg) || !s->fast_value[arg->id] ||
+            s->fast_value[arg->id] != s->fast_value[param->id]) {
+            sh4_vir_load_slot(s, s->scratch_base + i);
+            sh4_vir_store_value(s, param->id);
+        }
         param = param->param_next;
     }
     if (param)
@@ -1295,6 +1385,7 @@ static void sh4_vir_plan_switches(sh4_vir_state_t *s,
             !sh4_vir_switch_plan(s, b, &plan, true))
             continue;
         s->switch_kind[b->id] = 1;
+        s->switch_selector[b->id] = plan.selector->id;
         for (int i = 1; i < plan.count; i++)
             s->switch_kind[plan.blocks[i]->id] = 2;
     }
@@ -1528,9 +1619,15 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
 #define SH4_LIVE_WORDS ((SH4_VIR_MAX_VALUES + 31) / 32)
 typedef struct {
     const vir_value_t *values[SH4_VIR_MAX_VALUES];
-    uint32_t in[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
-    uint32_t out[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
+    union {
+        struct {
+            uint32_t in[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
+            uint32_t out[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
+        } flow;
+        uint32_t affinity[SH4_VIR_MAX_VALUES][SH4_LIVE_WORDS];
+    } work;
     uint32_t conflicts[SH4_VIR_MAX_VALUES][SH4_LIVE_WORDS];
+    unsigned char has_affinity[SH4_VIR_MAX_VALUES];
     int color[SH4_VIR_MAX_VALUES];
 } sh4_vir_liveness_t;
 
@@ -1580,8 +1677,8 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             continue;
         for (const vir_use_t *use = v->uses; use; use = use->next) {
             const vir_block_t *b = vir_use_block(use);
-            if (b && b != v->block && !sh4_live_test(l->in[b->id], id)) {
-                sh4_live_set(l->in[b->id], id);
+            if (b && b != v->block && !sh4_live_test(l->work.flow.in[b->id], id)) {
+                sh4_live_set(l->work.flow.in[b->id], id);
                 queue[tail++] = b;
             }
         }
@@ -1589,9 +1686,9 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             const vir_block_t *b = queue[head++];
             for (const vir_edge_t *e = b->incoming; e; e = e->next_incoming) {
                 const vir_block_t *pred = e->from;
-                sh4_live_set(l->out[pred->id], id);
-                if (pred != v->block && !sh4_live_test(l->in[pred->id], id)) {
-                    sh4_live_set(l->in[pred->id], id);
+                sh4_live_set(l->work.flow.out[pred->id], id);
+                if (pred != v->block && !sh4_live_test(l->work.flow.in[pred->id], id)) {
+                    sh4_live_set(l->work.flow.in[pred->id], id);
                     queue[tail++] = pred;
                 }
             }
@@ -1609,12 +1706,14 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
             if (v->block == b)
                 begin = v->is_block_param ? -1 :
                         v->def_effect ? v->def_effect->order : v->order;
-            else if (sh4_live_test(l->in[b->id], id))
+            else if (sh4_live_test(l->work.flow.in[b->id], id))
                 begin = -1;
             else
                 continue;
             int end = begin;
-            if (sh4_live_test(l->out[b->id], id))
+            if (sh4_live_test(l->work.flow.out[b->id], id) ||
+                (s->switch_kind[b->id] == 1 &&
+                 s->switch_selector[b->id] == id))
                 end = b->next_order;
             for (const vir_use_t *u = v->uses; u; u = u->next)
                 if (vir_use_block(u) == b && vir_use_order(u) > end)
@@ -1631,6 +1730,26 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
         }
     }
 
+    /* Flow bitsets are dead after interference construction. Reuse
+     * their storage for affinity to stay inside the resident EDL arena.
+     */
+    memset(l->work.affinity, 0, sizeof(l->work.affinity));
+    /* Phi arguments and parameters want the same color. Interference
+     * remains authoritative: never merge two simultaneously live values.
+     */
+    for (const vir_block_t *b = graph->blocks; b; b = b->next)
+        for (const vir_edge_t *e = b->outgoing; e; e = e->next_outgoing) {
+            const vir_value_t *p = e->to->params;
+            for (int i = 0; i < e->arg_count && p; i++, p = p->param_next) {
+                int a = e->args[i]->id, d = p->id;
+                if (a != d && l->values[a] && l->values[d]) {
+                    sh4_live_set(l->work.affinity[a], d);
+                    sh4_live_set(l->work.affinity[d], a);
+                    l->has_affinity[a] = l->has_affinity[d] = 1;
+                }
+            }
+        }
+
     for (int id = 0; id < s->value_count; id++) {
         uint32_t unavailable[(SH4_VIR_MAX_VALUES + 6 + 31) / 32] = {0};
         if (!l->values[id])
@@ -1641,7 +1760,45 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
         int color = 0;
         while (sh4_live_test(unavailable, color))
             color++;
+        for (int prev = 0; l->has_affinity[id] && prev < id; prev++)
+            if (l->color[prev] >= 0 && l->color[prev] < 6 &&
+                sh4_live_test(l->work.affinity[id], prev) &&
+                !sh4_live_test(unavailable, l->color[prev])) {
+                color = l->color[prev];
+                break;
+            }
         l->color[id] = color;
+    }
+
+    /* Revisit already-colored phi partners. Only change a color when
+     * it improves the number of eliminated copies, and check both
+     * halves of the triangular interference graph.
+     */
+    for (int id = 0; id < s->value_count; id++) {
+        if (!l->has_affinity[id] || l->color[id] < 0 || l->color[id] >= 6)
+            continue;
+        int score[6] = {0};
+        unsigned int blocked = 0;
+        for (int other = 0; other < s->value_count; other++) {
+            int color = l->color[other];
+            if (other == id || color < 0 || color >= 6)
+                continue;
+            if (sh4_live_test(l->work.affinity[id], other))
+                score[color]++;
+            if (other < id ? sh4_live_test(l->conflicts[id], other) :
+                             sh4_live_test(l->conflicts[other], id))
+                blocked |= 1u << color;
+        }
+        int best = l->color[id];
+        for (int color = 0; color < 6; color++)
+            if (!(blocked & (1u << color)) && score[color] > score[best])
+                best = color;
+        l->color[id] = best;
+    }
+    for (int id = 0; id < s->value_count; id++) {
+        int color = l->color[id];
+        if (color < 0)
+            continue;
         if (color < 6) {
             s->fast_value[id] = (unsigned char) (8 + color);
             s->saved_regs |= 1u << color;
@@ -1688,6 +1845,10 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
             *error = "too many VIR blocks";
             return -1;
         }
+    /* A synthesized table consumes its selector at the terminator,
+     * later than the original first equality test. Protect that range.
+     */
+    sh4_vir_plan_switches(s, graph);
     next_local_slot = sh4_vir_allocate_values(s, graph);
     s->stack_root_base = next_local_slot;
 
@@ -1749,7 +1910,6 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
     }
 
 
-    sh4_vir_plan_switches(s, graph);
     sh4_vir_prologue(s);
     int k = 0;
     for (const vir_value_t *p = graph->blocks->params; p; p = p->param_next) {
@@ -1757,8 +1917,7 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
             *error = "SH4 malformed entry function argument";
             return -1;
         }
-        sc_emit(&s->code, sh4_mov_rr(4 + k, 0));
-        sh4_vir_store_value(s, p->id);
+        sh4_vir_store_from(s, p->id, 4 + k);
         k++;
     }
     if (k != signature->param_count) {

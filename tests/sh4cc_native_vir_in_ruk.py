@@ -637,6 +637,35 @@ int main(void)
     return dispatch(a) + dispatch(b) + dispatch(c);
 }
 """, 27),
+    "coalesce_live_phi": ("""int probe(int x, int n)
+{
+    int a = x, b = x + 3;
+    for (int i = 0; i < n; i++) {
+        if (i & 1) a += b;
+        else b += a;
+    }
+    return a * 10 + b;
+}
+int main(void)
+{
+    volatile int seed = 2, n = 4;
+    return probe(seed, n);
+}
+""", 266),
+    "coalesce_direct_loads": ("""int f(int *p, int a, int b, int c)
+{
+    int x = *p;
+    *p = x + a;
+    return x < b ? *p - c : ~x;
+}
+int main(void)
+{
+    volatile int seed = 5;
+    int x = seed;
+    int ret = f(&x, 7, 9, 2);
+    return ret + x;
+}
+""", 22),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
