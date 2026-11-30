@@ -137,7 +137,8 @@ def main():
             status = result["status"]
             if status in ("WRONG", "ERROR") or (
                     status == "UNSUPPORTED" and
-                    (tier == "core" or method.startswith("gcc_"))):
+                    (tier == "core" or method.startswith("gcc_") or
+                     (case.get("require_vir", False) and method != "bootstrap"))):
                 failures.append(f"{name} {method}: {result}")
         ours, gcc = methods["vir_debug_o2"], methods["gcc_O2"]
         if tier == "core" and ours["status"] == gcc["status"] == "PASS":
