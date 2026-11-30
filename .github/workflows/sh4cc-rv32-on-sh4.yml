@@ -90,6 +90,31 @@ jobs:
             --compiler-edl artifacts/riscv-on-sh4/sh4cc-full-vir.edl \
             --host-sh4 out/shecc-sh4-vir \
             --report artifacts/riscv-on-sh4/sh4-vir-results.json
+      - name: Extended and development RuK arena smoke (1 MiB resident heap)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=artifacts/riscv-on-sh4
+          sh4a_nofpueb-elf-gcc -std=c99 -Os \
+            -ffunction-sections -fdata-sections \
+            -DSH4CC_EDL_HEAP_CAPACITY=1048576u \
+            -c tools/sh4cc_rv32_edl_bridge.c -o "$dir/bridge-extended.o"
+          sh4a_nofpueb-elf-gcc -static -nostartfiles \
+            -Wl,--emit-relocs,--gc-sections,--allow-multiple-definition \
+            -Wl,-e,_edl_main -Wl,--section-start=.text=0x8c800000 \
+            "$dir/shecc-full-vir-sh4.o" "$dir/bridge-extended.o" -lc -lgcc \
+            -o "$dir/shecc-extended.elf"
+          sh4a_nofpueb-elf-objcopy --strip-debug "$dir/shecc-extended.elf"
+          for profile in extended development; do
+            python3 tools/sh4cc_rv32_native_pack.py \
+              "$dir/shecc-extended.elf" "$dir/sh4cc-$profile.edl" \
+              --command sh4cc-vir --arena-profile "$profile" \
+              --report "$dir/$profile-relocations.json"
+            python3 tests/sh4cc_native_vir_in_ruk.py \
+              --ruk dependencies/ruk --compiler-edl "$dir/sh4cc-$profile.edl" \
+              --host-sh4 out/shecc-sh4-vir --arena-profile "$profile" --smoke \
+              --report "$dir/$profile-results.json"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -99,4 +124,8 @@ jobs:
             artifacts/riscv-on-sh4/sh4-vir-results.json
             artifacts/riscv-on-sh4/sh4-relocations.json
             artifacts/riscv-on-sh4/results.json
+            artifacts/riscv-on-sh4/sh4cc-extended.edl
+            artifacts/riscv-on-sh4/sh4cc-development.edl
+            artifacts/riscv-on-sh4/*-relocations.json
+            artifacts/riscv-on-sh4/*-results.json
           if-no-files-found: warn
