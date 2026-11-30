@@ -30,7 +30,8 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     cases = json.loads((root / "cases.json").read_text())["cases"]
-    methods = ("bootstrap", "vir_o0", "vir_o2")
+    methods = ("bootstrap", "vir_o0", "vir_o2",
+               "vir_debug_o0", "vir_debug_o2")
     results = []
     failures = []
 
@@ -40,13 +41,15 @@ def main():
         item = {"name": name, "expected": case["expected"],
                 "tier": case["tier"], "methods": {}}
         for method in methods:
-            dest = out / method / (name + ".edl")
+            debug = method.startswith("vir_debug")
+            dest = out / method / (name + (".elf" if debug else ".edl"))
             dest.parent.mkdir(parents=True, exist_ok=True)
             if method == "bootstrap":
                 command = [args.bootstrap, str(src), str(dest), name]
             else:
-                command = [args.vir, "--sh4-edl", "--no-libc", "-o", str(dest)]
-                if method == "vir_o0":
+                command = [args.vir, "--sh4-debug" if debug else "--sh4-edl",
+                           "--no-libc", "-o", str(dest)]
+                if method.endswith("o0"):
                     command.append("--no-opt")
                 command.append(str(src))
             rc, message = compile_case(command)

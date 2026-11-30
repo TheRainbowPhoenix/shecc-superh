@@ -2,9 +2,8 @@
  * Experimental shecc VIR-to-SH4 EDL backend.
  *
  * The stage-0 host compiler supplies fully optimized, verified SSA graphs. This
- * backend intentionally spills each SSA value to an SH4 stack slot. Only
- * no-argument int main(void), no calls or global variables, is accepted until
- * the native ABI and general register allocator are implemented.
+ * backend assigns SSA values to preserved registers or reusable spill slots
+ * using CFG liveness. The supported entry remains int main(void).
  *
  * Unlike the separate sh4cc bootstrap, this path uses shecc's real lexer, C
  * parser, SCCP/GVN/DCE/loop optimizers and verified VIR graph.
@@ -57,8 +56,9 @@ typedef struct {
     int fixup_count;
     int save_pr;
     int pending_t_block; /* A terminal VIR comparison already sets SH4 T. */
-    int save_r13;        /* Block-local SSA allocator uses preserved R13. */
-    unsigned char fast_value[SH4_VIR_MAX_VALUES];
+    unsigned int saved_regs; /* bit 0..5 = preserved R8..R13 */
+    unsigned char fast_value[SH4_VIR_MAX_VALUES]; /* register or zero */
+    int spill_slot[SH4_VIR_MAX_VALUES];
     sh4_vir_function_t functions[SH4_VIR_MAX_FUNCS];
     int function_count;
     sh4_vir_callfix_t callfix[SH4_VIR_MAX_CALLS];
@@ -140,6 +140,14 @@ static void sh4_vir_store_slot(sh4_vir_state_t *s, int slot)
     sc_emit(c, sh4_movl_store(0, 2));
 }
 
+static void sh4_vir_store_value(sh4_vir_state_t *s, int id)
+{
+    if (s->fast_value[id])
+        sc_emit(&s->code, sh4_mov_rr(0, s->fast_value[id]));
+    else
+        sh4_vir_store_slot(s, s->spill_slot[id]);
+}
+
 /* Signed 8-bit constants can be materialized in one SH4 instruction. */
 static bool sh4_vir_inline_constant(const vir_value_t *v)
 {
@@ -191,10 +199,10 @@ static void sh4_vir_load(sh4_vir_state_t *s, const vir_value_t *value)
         return;
     }
     if (s->fast_value[value->id]) {
-        sc_emit(&s->code, sh4_mov_rr(13, 0));
+        sc_emit(&s->code, sh4_mov_rr(s->fast_value[value->id], 0));
         return;
     }
-    sh4_vir_load_slot(s, value->id);
+    sh4_vir_load_slot(s, s->spill_slot[value->id]);
 }
 
 static void sh4_vir_prologue(sh4_vir_state_t *s)
@@ -205,8 +213,9 @@ static void sh4_vir_prologue(sh4_vir_state_t *s)
     sc_emit(c, 0x2fe6); /* mov.l r14,@-r15 */
     if (s->save_pr)
         sc_emit(c, 0x4f22); /* sts.l pr,@-r15 */
-    if (s->save_r13)
-        sc_emit(c, 0x2fd6); /* mov.l r13,@-r15 */
+    for (int reg = 8; reg <= 13; reg++)
+        if (s->saved_regs & (1u << (reg - 8)))
+            sc_emit(c, (uint16_t) (0x2f06u | (reg << 4)));
     for (int reg = 8; reg < 8 + s->bank_count; reg++)
         sc_emit(c, (uint16_t) (0x2f06u | (reg << 4))); /* save bank */
     while (size > 0) {
@@ -248,8 +257,9 @@ static void sh4_vir_epilogue(sh4_vir_state_t *s)
     }
     for (int reg = 7 + s->bank_count; reg >= 8; reg--)
         sc_emit(c, (uint16_t) (0x60f6u | (reg << 8))); /* restore bank */
-    if (s->save_r13)
-        sc_emit(c, 0x6df6); /* mov.l @r15+,r13 */
+    for (int reg = 13; reg >= 8; reg--)
+        if (s->saved_regs & (1u << (reg - 8)))
+            sc_emit(c, (uint16_t) (0x60f6u | (reg << 8)));
     if (s->save_pr)
         sc_emit(c, 0x4f26); /* lds.l @r15+,pr */
     /* RTS computes the return address from PR before executing its delay slot.
@@ -766,10 +776,7 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
         sc_fail(c, "VIR operation not implemented for SH4");
         return;
     }
-    if (s->fast_value[v->id])
-        sc_emit(c, sh4_mov_rr(0, 13));
-    else
-        sh4_vir_store_slot(s, v->id);
+    sh4_vir_store_value(s, v->id);
 }
 
 static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
@@ -798,7 +805,7 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
             sc_fail(c, "unsupported SH4 typed load");
             return;
         }
-        sh4_vir_store_slot(s, effect->result->id);
+        sh4_vir_store_value(s, effect->result->id);
     } else if (vir_effect_is_store(effect->kind)) {
         if (!effect->address || !effect->stored_value) {
             sc_fail(c, "malformed VIR store effect");
@@ -844,7 +851,7 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
         s->callfix[s->call_count].site = site;
         s->callfix[s->call_count++].callee = effect->callee;
         if (effect->result)
-            sh4_vir_store_slot(s, effect->result->id);
+            sh4_vir_store_value(s, effect->result->id);
     } else {
         sc_fail(c, "unsupported VIR memory effect or indirect SH4 call");
     }
@@ -877,7 +884,7 @@ static void sh4_vir_edge_copies(sh4_vir_state_t *s, const vir_edge_t *edge)
             return;
         }
         sh4_vir_load_slot(s, s->scratch_base + i);
-        sh4_vir_store_slot(s, param->id);
+        sh4_vir_store_value(s, param->id);
         param = param->param_next;
     }
     if (param)
@@ -958,52 +965,140 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
     }
 }
 
-/* Conservative SSA live-interval allocation using one preserved register.
- *
- * The already-allocated R8-R12 frame banks give single-instruction access to
- * the first 96 SSA values. R13 is profitably used only for SSA values outside
- * those banks, where each access otherwise needs address arithmetic. A value is
- * eligible only if all its uses are in its defining basic block, strictly after
- * its definition, and no earlier R13 live interval overlaps. The VIR use-def
- * links include memory effects and branch/return uses.
- *
- * This is real use/def interval analysis, but *not* a complete multi-register
- * allocator. In particular, block parameters/phi copies, values crossing edges,
- * call results and values with cheap banked loads remain stack-bound. R13 is
- * callee-saved once per function, including recursive calls.
+/* SSA liveness: walk backward from every use to its dominating definition.
+ * Edge uses belong to the predecessor; block parameters are defined at entry.
+ * Each value visits a block at most once, including loop backedges. Build
+ * interference from overlapping closed intervals inside each block.
+ * R8-R13 survive calls; R0-R7, T, PR and MACH/MACL remain emitter scratch.
+ * Spill colors reuse stack slots only for noninterfering SSA values.
  */
-static void sh4_vir_allocate_local_values(sh4_vir_state_t *s,
-                                          const vir_function_t *graph)
+#define SH4_LIVE_WORDS ((SH4_VIR_MAX_VALUES + 31) / 32)
+typedef struct {
+    const vir_value_t *values[SH4_VIR_MAX_VALUES];
+    uint32_t in[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
+    uint32_t out[SH4_VIR_MAX_BLOCKS][SH4_LIVE_WORDS];
+    uint32_t conflicts[SH4_VIR_MAX_VALUES][SH4_LIVE_WORDS];
+    int color[SH4_VIR_MAX_VALUES];
+} sh4_vir_liveness_t;
+
+static sh4_vir_liveness_t sh4_vir_live;
+
+static bool sh4_live_test(const uint32_t *bits, int id)
 {
+    return (bits[id >> 5] & (1u << (id & 31))) != 0;
+}
+
+static void sh4_live_set(uint32_t *bits, int id)
+{
+    bits[id >> 5] |= 1u << (id & 31);
+}
+
+static void sh4_live_record(sh4_vir_liveness_t *l, const vir_value_t *v)
+{
+    if (v && v->id >= 0 && v->id < SH4_VIR_MAX_VALUES &&
+        !sh4_vir_inline_constant(v))
+        l->values[v->id] = v;
+}
+
+static int sh4_vir_allocate_values(sh4_vir_state_t *s,
+                                  const vir_function_t *graph)
+{
+    sh4_vir_liveness_t *l = &sh4_vir_live;
+    int spills = 0;
+    memset(l, 0, sizeof(*l));
     memset(s->fast_value, 0, sizeof(s->fast_value));
-    s->save_r13 = 0;
+    s->saved_regs = 0;
     for (const vir_block_t *b = graph->blocks; b; b = b->next) {
-        int live_until = -1;
-        for (const vir_value_t *v = b->head; v; v = v->next) {
-            if (v->id < 16 * (s->bank_count + 1) || v->id >= s->value_count ||
-                v->order <= live_until || v->is_block_param ||
-                v->opcode == VIR_OP_CONST || v->opcode == VIR_OP_LOAD ||
-                v->opcode == VIR_OP_CALL || v->opcode == VIR_OP_PARAM)
-                continue;
-            int last = -1, uses = 0;
-            bool local_only = true;
-            for (const vir_use_t *use = v->uses; use; use = use->next) {
-                if (use->kind == VIR_USE_EDGE || vir_use_block(use) != b ||
-                    vir_use_order(use) <= v->order) {
-                    local_only = false;
-                    break;
-                }
-                if (vir_use_order(use) > last)
-                    last = vir_use_order(use);
-                uses++;
+        for (const vir_value_t *p = b->params; p; p = p->param_next)
+            sh4_live_record(l, p);
+        for (const vir_value_t *v = b->head; v; v = v->next)
+            sh4_live_record(l, v);
+        for (const vir_effect_t *e = b->effects; e; e = e->next)
+            sh4_live_record(l, e->result);
+    }
+
+    for (int id = 0; id < s->value_count; id++) {
+        const vir_value_t *v = l->values[id];
+        const vir_block_t *queue[SH4_VIR_MAX_BLOCKS];
+        int head = 0, tail = 0;
+        l->color[id] = -1;
+        s->spill_slot[id] = -1;
+        if (!v)
+            continue;
+        for (const vir_use_t *use = v->uses; use; use = use->next) {
+            const vir_block_t *b = vir_use_block(use);
+            if (b && b != v->block && !sh4_live_test(l->in[b->id], id)) {
+                sh4_live_set(l->in[b->id], id);
+                queue[tail++] = b;
             }
-            if (local_only && uses >= 2) {
-                s->fast_value[v->id] = 1;
-                live_until = last;
-                s->save_r13 = 1;
+        }
+        while (head < tail) {
+            const vir_block_t *b = queue[head++];
+            for (const vir_edge_t *e = b->incoming; e; e = e->next_incoming) {
+                const vir_block_t *pred = e->from;
+                sh4_live_set(l->out[pred->id], id);
+                if (pred != v->block && !sh4_live_test(l->in[pred->id], id)) {
+                    sh4_live_set(l->in[pred->id], id);
+                    queue[tail++] = pred;
+                }
             }
         }
     }
+
+    for (const vir_block_t *b = graph->blocks; b; b = b->next) {
+        int ids[SH4_VIR_MAX_VALUES], first[SH4_VIR_MAX_VALUES];
+        int last[SH4_VIR_MAX_VALUES], count = 0;
+        for (int id = 0; id < s->value_count; id++) {
+            const vir_value_t *v = l->values[id];
+            if (!v)
+                continue;
+            int begin;
+            if (v->block == b)
+                begin = v->is_block_param ? -1 :
+                        v->def_effect ? v->def_effect->order : v->order;
+            else if (sh4_live_test(l->in[b->id], id))
+                begin = -1;
+            else
+                continue;
+            int end = begin;
+            if (sh4_live_test(l->out[b->id], id))
+                end = b->next_order;
+            for (const vir_use_t *u = v->uses; u; u = u->next)
+                if (vir_use_block(u) == b && vir_use_order(u) > end)
+                    end = vir_use_order(u);
+            for (int i = 0; i < count; i++)
+                if (begin <= last[i] && first[i] <= end) {
+                    /* Only the later ID needs the bit: greedy coloring is
+                     * in increasing SSA ID order, not execution order. */
+                    sh4_live_set(l->conflicts[id], ids[i]);
+                }
+            ids[count] = id;
+            first[count] = begin;
+            last[count++] = end;
+        }
+    }
+
+    for (int id = 0; id < s->value_count; id++) {
+        uint32_t unavailable[(SH4_VIR_MAX_VALUES + 6 + 31) / 32] = {0};
+        if (!l->values[id])
+            continue;
+        for (int prev = 0; prev < id; prev++)
+            if (l->color[prev] >= 0 && sh4_live_test(l->conflicts[id], prev))
+                sh4_live_set(unavailable, l->color[prev]);
+        int color = 0;
+        while (sh4_live_test(unavailable, color))
+            color++;
+        l->color[id] = color;
+        if (color < 6) {
+            s->fast_value[id] = (unsigned char) (8 + color);
+            s->saved_regs |= 1u << color;
+        } else {
+            s->spill_slot[id] = color - 6;
+            if (color - 5 > spills)
+                spills = color - 5;
+        }
+    }
+    return spills;
 }
 
 /* Each function owns its frame, phi-copies, and local branch fixups, while
@@ -1033,9 +1128,15 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
     s->value_count = graph->next_value_id;
     for (int i = 0; i < SH4_VIR_MAX_VALUES; i++)
         s->root_slots[i] = -1;
-    next_local_slot = s->value_count;
     for (int i = 0; i < SH4_VIR_MAX_BLOCKS; i++)
         s->block_words[i] = -1;
+    for (const vir_block_t *b = graph->blocks; b; b = b->next)
+        if (b->id < 0 || b->id >= SH4_VIR_MAX_BLOCKS) {
+            *error = "too many VIR blocks";
+            return -1;
+        }
+    next_local_slot = sh4_vir_allocate_values(s, graph);
+    s->stack_root_base = next_local_slot;
 
     for (const vir_block_t *b = graph->blocks; b; b = b->next) {
         if (b->id < 0 || b->id >= SH4_VIR_MAX_BLOCKS) {
@@ -1084,21 +1185,17 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
             biggest_phi = b->param_count;
     }
 
-    s->stack_root_base = s->value_count;
     s->root_count = highest_root;
     s->scratch_base = next_local_slot;
     s->stack_size = (s->scratch_base + biggest_phi) * 4;
     s->stack_size = (s->stack_size + 15) & -16;
-    s->bank_count = (s->stack_size - 1) / 64;
-    if (s->bank_count > 5)
-        s->bank_count = 5;
-    if (s->stack_size <= 0 || s->stack_size > SH4_VIR_MAX_FRAME) {
+    s->bank_count = 0; /* R8-R13 now hold live SSA values. */
+    if (s->stack_size < 0 || s->stack_size > SH4_VIR_MAX_FRAME) {
         *error = "SH4 VIR stack frame too large";
         return -1;
     }
 
 
-    sh4_vir_allocate_local_values(s, graph);
     sh4_vir_prologue(s);
     int k = 0;
     for (const vir_value_t *p = graph->blocks->params; p; p = p->param_next) {
@@ -1107,7 +1204,7 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
             return -1;
         }
         sc_emit(&s->code, sh4_mov_rr(4 + k, 0));
-        sh4_vir_store_slot(s, p->id);
+        sh4_vir_store_value(s, p->id);
         k++;
     }
     if (k != signature->param_count) {
@@ -1137,6 +1234,92 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
     return 0;
 }
 
+/* A fixed-address freestanding executable for direct-main benchmarking.
+ * No EDL metadata, relocation sentinel, CRT or startup instructions.
+ * Preserve the same code/data offsets as the EDL backend; only section
+ * boundaries differ. Literal islands are deliberately counted in .text.
+ */
+static int sh4_vir_debug_elf(sh4cc_compiler *c,
+                             unsigned char *output,
+                             size_t capacity,
+                             size_t *written,
+                             const char **error)
+{
+    static const char names[] =
+        "\0.text\0.data\0.rodata\0.symtab\0.strtab\0.shstrtab\0";
+    static const char symbols[] = "\0_main\0";
+    sc_image w = {output, capacity, 256, NULL};
+    size_t code_bytes = (size_t) c->length * 2;
+    size_t data_offset = sc_align4(code_bytes);
+    size_t ro_offset = data_offset + c->global_bytes;
+    size_t load_bytes = ro_offset + c->rodata_bytes;
+    size_t text = sc_allocate(&w, load_bytes);
+    size_t symtab = sc_allocate(&w, 32);
+    size_t strtab = sc_allocate(&w, sizeof(symbols));
+    size_t shstrtab = sc_allocate(&w, sizeof(names));
+    size_t sht = sc_allocate(&w, 7 * 40);
+    if (w.error || w.length > SH4CC_IMAGE_LIMIT) {
+        *error = w.error ? w.error : "SH4 debug ELF too large";
+        return -1;
+    }
+    memset(output, 0, w.length);
+    for (int i = 0; i < c->length; i++)
+        sh4_write16(output + text + (size_t) i * 2, c->words[i],
+                    SH4CC_BIG_ENDIAN);
+    if (c->rodata_bytes)
+        memcpy(output + text + ro_offset, c->rodata, c->rodata_bytes);
+    memcpy(output, "\177ELF", 4);
+    output[4] = 1;
+    output[5] = 2;
+    output[6] = 1;
+    sc_u16(output, 16, 2);
+    sc_u16(output, 18, 42);
+    sc_u32(output, 20, 1);
+    sc_u32(output, 24, SH4CC_IMAGE_BASE);
+    sc_u32(output, 28, 52);
+    sc_u32(output, 32, (uint32_t) sht);
+    sc_u32(output, 36, 0x11);
+    sc_u16(output, 40, 52);
+    sc_u16(output, 42, 32);
+    sc_u16(output, 44, 1);
+    sc_u16(output, 46, 40);
+    sc_u16(output, 48, 7);
+    sc_u16(output, 50, 6);
+    sc_u32(output, 52, 1);
+    sc_u32(output, 56, (uint32_t) text);
+    sc_u32(output, 60, SH4CC_IMAGE_BASE);
+    sc_u32(output, 64, SH4CC_IMAGE_BASE);
+    sc_u32(output, 68, (uint32_t) load_bytes);
+    sc_u32(output, 72, (uint32_t) load_bytes);
+    sc_u32(output, 76, c->global_bytes ? 7 : 5);
+    sc_u32(output, 80, 0x100);
+    sc_u32(output, symtab + 16, 1);
+    sc_u32(output, symtab + 20, SH4CC_IMAGE_BASE);
+    output[symtab + 28] = 0x12;
+    sc_u16(output, symtab + 30, 1);
+    memcpy(output + strtab, symbols, sizeof(symbols));
+    memcpy(output + shstrtab, names, sizeof(names));
+#define SH4_DEBUG_NAME(n) sc_name_offset(names, sizeof(names), (n))
+    sc_section(&w, (int) sht + 40, SH4_DEBUG_NAME(".text"), 1, 6,
+               SH4CC_IMAGE_BASE, (uint32_t) text, (uint32_t) code_bytes,
+               0, 0, 2, 0);
+    sc_section(&w, (int) sht + 80, SH4_DEBUG_NAME(".data"), 1, 3,
+               SH4CC_IMAGE_BASE + (uint32_t) data_offset,
+               (uint32_t) (text + data_offset), c->global_bytes, 0, 0, 4, 0);
+    sc_section(&w, (int) sht + 120, SH4_DEBUG_NAME(".rodata"), 1, 2,
+               SH4CC_IMAGE_BASE + (uint32_t) ro_offset,
+               (uint32_t) (text + ro_offset), c->rodata_bytes, 0, 0, 4, 0);
+    sc_section(&w, (int) sht + 160, SH4_DEBUG_NAME(".symtab"), 2, 0, 0,
+               (uint32_t) symtab, 32, 5, 1, 4, 16);
+    sc_section(&w, (int) sht + 200, SH4_DEBUG_NAME(".strtab"), 3, 0, 0,
+               (uint32_t) strtab, sizeof(symbols), 0, 0, 1, 0);
+    sc_section(&w, (int) sht + 240, SH4_DEBUG_NAME(".shstrtab"), 3, 0, 0,
+               (uint32_t) shstrtab, sizeof(names), 0, 0, 1, 0);
+#undef SH4_DEBUG_NAME
+    *written = w.length;
+    return 0;
+}
+
 /* Enumerate the entire directly-reachable call graph, then emit functions into
  * the same position-independent .text. No runtime dynamic linker and no
  * absolute function pointers are necessary for these direct calls.
@@ -1144,6 +1327,7 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
 static int sh4_vir_compile(const vir_function_t *graph,
                            const vir_call_signature_t *signature,
                            const char *command,
+                           bool debug_elf,
                            unsigned char *output,
                            size_t capacity,
                            size_t *written,
@@ -1194,6 +1378,10 @@ static int sh4_vir_compile(const vir_function_t *graph,
          b = b->next)
         if (b->effects)
             needs_init = true;
+    if (needs_init && debug_elf) {
+        *error = "SH4 debug ELF requires globals without runtime initialization";
+        return -1;
+    }
     if (needs_init) {
         const vir_call_signature_t *init_signature =
             vir_frontend_signature(GLOBAL_FUNC);
@@ -1306,5 +1494,7 @@ static int sh4_vir_compile(const vir_function_t *graph,
         *error = s->code.error;
         return -1;
     }
+    if (debug_elf)
+        return sh4_vir_debug_elf(&s->code, output, capacity, written, error);
     return sc_build_elf(&s->code, command, output, capacity, written, error);
 }

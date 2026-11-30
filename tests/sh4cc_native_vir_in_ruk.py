@@ -393,6 +393,50 @@ int main(void)
     return (q == -306783378) + 2 * (r == -2);
 }
 """, 3),
+    "ssa_phi_cycle": ("""int main(void)
+{
+    volatile int n = 5;
+    int a = 1, b = 2, c = 3;
+    for (int i = 0; i < n; i++) {
+        int old = a;
+        a = b;
+        b = c;
+        c = old;
+    }
+    return 100 * a + 10 * b + c;
+}
+""", 312),
+    "ssa_call_pressure": ("""int bump(int x) { return x * 3 + 1; }
+int main(void)
+{
+    volatile int seed = 7;
+    int a = seed;
+    int b = seed + 1;
+    int c = seed + 2;
+    int d = seed + 3;
+    int e = seed + 4;
+    int f = seed + 5;
+    int g = seed + 6;
+    int h = seed + 7;
+    int v = bump(seed);
+    return a + b + c + d + e + f + g + h + v;
+}
+""", 106),
+    "ssa_live_through_diamond": ("""int bump(int x) { return x + 3; }
+int main(void)
+{
+    volatile int seed = 7;
+    int base = seed * 3;
+    int sum = 0;
+    for (int i = 0; i < 5; i++) {
+        if (i & 1)
+            sum += bump(base + i);
+        else
+            sum += base - i;
+    }
+    return sum + base;
+}
+""", 130),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;

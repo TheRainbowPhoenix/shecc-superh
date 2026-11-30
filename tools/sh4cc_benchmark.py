@@ -2,7 +2,8 @@
 """Compare executable SH4 output from sh4cc and GCC in the same RuK CPU core.
 
 Measures .text bytes and RuK cpu.step() calls; these are not hardware cycles.
-GCC ELF starts at main(), whereas sh4cc files use the EDL loader.
+VIR debug ELF and GCC ELF start at main() in the same CPU harness.
+EDL measurements are retained separately for end-to-end comparisons.
 """
 import argparse
 import io
@@ -14,7 +15,8 @@ import sys
 
 MAX_STEPS = 400000
 GCC_LEVELS = ("O0", "O1", "O2", "Os")
-OUR_MODES = ("bootstrap", "vir_o0", "vir_o2")
+OUR_MODES = ("bootstrap", "vir_o0", "vir_o2",
+             "vir_debug_o0", "vir_debug_o2")
 
 def elf_info(path):
     blob = path.read_bytes()
@@ -61,7 +63,7 @@ def execute_edl(path):
     value, steps, _ = run(machine, service, symbols, max_steps=MAX_STEPS)
     return value, steps, size - 4
 
-def execute_gcc(path):
+def execute_direct(path):
     from ruk.exword import EXWord
     entry, segments, size = elf_info(path)
     machine = EXWord()
@@ -73,7 +75,7 @@ def execute_gcc(path):
         # Reject P0, MMIO and addresses outside the SDRAM window.
         if addr < 0x8c000000 or addr + memsz > 0x8d000000:
             raise ValueError(
-                f"GCC ELF PT_LOAD outside Exword SDRAM: {addr:#x}"
+                f"Direct ELF PT_LOAD outside Exword SDRAM: {addr:#x}"
                 f" + {memsz:#x}, expected P1 RAM")
         machine.ram.write_bin(addr-0x8c000000, data)
         if memsz > len(data):
@@ -92,16 +94,16 @@ def execute_gcc(path):
         unknown = len(getattr(cpu, "_warned_unknown", ()))
         cpu.step()
         if len(getattr(cpu, "_warned_unknown", ())) > unknown:
-            raise ValueError("RuK unsupported GCC SH4 opcode")
+            raise ValueError("RuK unsupported SH4 opcode")
         if cpu.expevt:
             raise ValueError(f"RuK exception {cpu.expevt:#x}")
-    raise ValueError("GCC program did not return before instruction limit")
+    raise ValueError("Direct ELF program did not return before instruction limit")
 
 def trial(path, expected, gcc=False):
     if not path.is_file():
         return {"status": "UNSUPPORTED"}
     try:
-        actual, steps, size = (execute_gcc(path) if gcc
+        actual, steps, size = (execute_direct(path) if gcc
                                else execute_edl(path))
         return {"status": "PASS" if actual == expected else "WRONG",
                 "actual": actual, "expected": expected,
@@ -125,7 +127,9 @@ def main():
         name, expected, tier = case["name"], case["expected"], case["tier"]
         methods = {}
         for mode in OUR_MODES:
-            methods[mode] = trial(args.our/mode/(name+".edl"), expected)
+            debug = mode.startswith("vir_debug")
+            methods[mode] = trial(args.our/mode/(name+(".elf" if debug else ".edl")),
+                                  expected, gcc=debug)
         for level in GCC_LEVELS:
             methods["gcc_"+level] = trial(
                 args.gcc/(name+"-"+level+".elf"), expected, gcc=True)
@@ -135,7 +139,7 @@ def main():
                     status == "UNSUPPORTED" and
                     (tier == "core" or method.startswith("gcc_"))):
                 failures.append(f"{name} {method}: {result}")
-        ours, gcc = methods["vir_o2"], methods["gcc_O2"]
+        ours, gcc = methods["vir_debug_o2"], methods["gcc_O2"]
         if tier == "core" and ours["status"] == gcc["status"] == "PASS":
             ratios_bytes.append(ours["text_bytes"]/max(gcc["text_bytes"],1))
             ratios_steps.append(ours["steps"]/max(gcc["steps"],1))
@@ -147,9 +151,9 @@ def main():
         "case_count": len(results),
         "core_cases": sum(r["tier"]=="core" for r in results),
         "advanced_cases": sum(r["tier"]=="advanced" for r in results),
-        "vir_o2_over_gcc_o2_median_text_ratio":
+        "vir_debug_o2_over_gcc_o2_median_text_ratio":
             statistics.median(ratios_bytes) if ratios_bytes else None,
-        "vir_o2_over_gcc_o2_median_step_ratio":
+        "vir_debug_o2_over_gcc_o2_median_step_ratio":
             statistics.median(ratios_steps) if ratios_steps else None,
         "failure_count": len(failures)
     }
@@ -159,7 +163,8 @@ def main():
     methods = list(OUR_MODES)+["gcc_"+x for x in GCC_LEVELS]
     lines = ["# SH4CC vs GCC: RuK results", "",
              "B = ELF .text bytes; steps = RuK interpreted CPU steps, not "
-             "hardware timing. GCC runs from main; sh4cc runs via EDL entry.",
+             "hardware timing. GCC and VIR debug start at main using identical "
+             "harnesses; other VIR and bootstrap columns include EDL entry/data.",
              "", "| Case | Expected | "+" | ".join(methods)+" |",
              "|---|---|"+"|".join(["---"]*len(methods))+"|"]
     for r in results:
@@ -170,10 +175,10 @@ def main():
                          str(value["steps"])+" steps")
                         if value["status"]=="PASS" else value["status"])
         lines.append("| "+" | ".join(cols)+" |")
-    lines.extend(["","Median VIR O2 / GCC O2 text ratio: "+
-                  str(summary["vir_o2_over_gcc_o2_median_text_ratio"]),
-                  "Median VIR O2 / GCC O2 instruction ratio: "+
-                  str(summary["vir_o2_over_gcc_o2_median_step_ratio"]), ""])
+    lines.extend(["","Median VIR debug O2 / GCC O2 text ratio: "+
+                  str(summary["vir_debug_o2_over_gcc_o2_median_text_ratio"]),
+                  "Median VIR debug O2 / GCC O2 instruction ratio: "+
+                  str(summary["vir_debug_o2_over_gcc_o2_median_step_ratio"]), ""])
     (args.report/"REPORT.md").write_text("\n".join(lines))
     print(json.dumps(summary,indent=2))
     if failures:

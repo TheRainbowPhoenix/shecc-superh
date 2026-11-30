@@ -336,6 +336,7 @@ int main(int argc, char *argv[])
     bool has_binding_option = false;
 #if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
     bool sh4_edl = false;
+    bool sh4_debug = false;
 #endif
 
 #ifdef __GLIBC__
@@ -355,6 +356,11 @@ int main(int argc, char *argv[])
 
     for (int i = 1; i < argc; i++) {
 #if defined(SH4CC_VIR_EXPERIMENT) && !defined(__SHECC__)
+        if (!strcmp(argv[i], "--sh4-debug")) {
+            sh4_edl = true;
+            sh4_debug = true;
+            continue;
+        }
         if (!strcmp(argv[i], "--sh4-edl") || !strcmp(argv[i], "--sh4-out")) {
             sh4_edl = true;
             continue;
@@ -550,7 +556,10 @@ int main(int argc, char *argv[])
         if (!out)
             usage_error("--sh4-edl requires -o output.edl");
         dot = strrchr(out, '.');
-        if (dot && !strcmp(dot, ".hh3"))
+        if (sh4_debug) {
+            if (!dot || strcmp(dot, ".elf"))
+                usage_error("--sh4-debug requires -o output.elf");
+        } else if (dot && !strcmp(dot, ".hh3"))
             target = "hh3";
         else if (dot && (!strcmp(dot, ".EXE") || !strcmp(dot, ".exe")))
             target = "ntos";
@@ -578,9 +587,11 @@ int main(int argc, char *argv[])
         signature = vir_frontend_signature(main_func);
         if (sh4_vir_compile(graph, signature,
                             !strcmp(target, "edl") ? command : "compiled",
-                            image, sizeof(image), &produced, &message))
+                            sh4_debug, image, sizeof(image), &produced, &message))
             fatal(message ? message : "SH4 VIR emission failed");
-        {
+        if (sh4_debug) {
+            memcpy(converted, image, produced);
+        } else {
             size_t converted_size = 0;
             if (sh4cc_transcode(image, produced, target, converted,
                                 sizeof(converted), &converted_size, &message))
