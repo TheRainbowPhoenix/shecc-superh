@@ -1,0 +1,15 @@
+{
+  "source": "original advanced compiler, GitHub a482de26, before function-renaming readability cleanup",
+  "optimization": "-O2",
+  "digests": {
+    "arc4": "4bcbdd927c84eb64215e2a8aedb5b636810da979d14c2b09f88a2dbae0abcb7d",
+    "crc32": "a1992da2811c1426c8e125a02a99256b78e69dcd2a0bb4e11d045ccdd24431c4",
+    "division": "f58a076d10ca6e94f0df93514ffa967388ebcb6e03ba9dca8d7c29ffcecca1e6",
+    "matrix": "1d5ced5da17aa81ce62f9df723c96bea4c5d48f537e579064aba8946ad0433cc",
+    "md5": "a93063efd59a99750b61c3c6f61b2934513d562e51bbe658552e74b8a7ee5fd0",
+    "prng_mix": "009711d7fd9e3133962e4b7c45a22c90dc07723f0b93715915d44819dcd0410b",
+    "quicksort": "1f0e651a6cbb5b122d7a065db7f9bd899a50b194c8433af295299e16721f68d7",
+    "sha256": "b516f4a6b0c19f584e6d19d5fb0bd70656dfe2c36ac7f50511eb16e11cd9b6bc",
+    "sieve": "04a9ee929e62b330cad5484c3b647c164ccad8e5164f7e3c9211ec5d3df0a16e"
+  }
+}

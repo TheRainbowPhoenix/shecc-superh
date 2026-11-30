@@ -1,0 +1,435 @@
+name: sh4cc - host baseline and SH4 target contracts
+
+on:
+  push:
+    branches: [sh4cc]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sh4cc-targets-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: Host frontend, VIR and packaging tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build host compiler (upstream x64 backend)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make ARCH=x64 USE_QEMU=0
+          make ARCH=x64 USE_QEMU=0 check-stage0
+          mkdir -p artifacts/host
+          cp out/shecc artifacts/host/sh4cc
+          file artifacts/host/sh4cc
+      - name: Validate new SH4 encoder and package format contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic \
+            tests/sh4cc_encode_test.c -o /tmp/sh4cc-encode-test
+          /tmp/sh4cc-encode-test
+          python3 -m unittest discover -v -s tests -p 'sh4cc_*test.py'
+          python3 -m py_compile tools/sh4cc_package.py tools/sh4cc_build.py
+      - name: Build bootstrap C-to-SH4 compiler and validate its ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic \
+            tools/sh4cc_bootstrap_host.c -o /tmp/sh4cc-bootstrap
+          /tmp/sh4cc-bootstrap tests/sh4cc_bootstrap_input.c \
+            artifacts/host/result.edl result
+          python3 tools/sh4cc_package.py --target edl \
+            --input artifacts/host/result.edl \
+            --output artifacts/host/result-validated.edl
+          cmp artifacts/host/result.edl artifacts/host/result-validated.edl
+          /tmp/sh4cc-bootstrap tests/sh4cc_bootstrap_input.c \
+            artifacts/host/result.hh3
+          /tmp/sh4cc-bootstrap tests/sh4cc_bootstrap_input.c \
+            artifacts/host/RESULT.EXE
+          python3 tools/sh4cc_package.py --target hh3 \
+            --input artifacts/host/result.hh3 \
+            --output artifacts/host/validated.hh3
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0,"tools")
+          from sh4cc_package import check_pe
+          check_pe("artifacts/host/RESULT.EXE")
+          print("PASS native sh4cc NTOS SH4BE PE32")
+          PY
+      - name: Compile optimized shecc VIR into native SH4BE EDL (O0 and O2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make ARCH=x64 USE_QEMU=0 sh4-vir
+          for opt in O0 O2; do
+            flags=()
+            if [ "$opt" = O0 ]; then flags=(--no-opt); fi
+            out="artifacts/host/vir-${opt,,}.edl"
+            out/shecc-sh4-vir --sh4-edl --no-libc "${flags[@]}" \
+              -o "$out" tests/sh4cc_vir_test.c
+            python3 tools/sh4cc_package.py --target edl \
+              --input "$out" --output "artifacts/host/checked-${opt,,}.edl"
+          done
+      - name: Compile C benchmark corpus with bootstrap, VIR O0 and VIR O2
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/sh4cc_bench_build.py \
+            --vir out/shecc-sh4-vir \
+            --bootstrap /tmp/sh4cc-bootstrap \
+            --out artifacts/bench-host
+      - name: Produce HH3 and NTOS binaries directly from optimized shecc VIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          out/shecc-sh4-vir --sh4-out --no-libc \
+            -o artifacts/host/virtest.hh3 tests/sh4cc_vir_test.c
+          out/shecc-sh4-vir --sh4-out --no-libc \
+            -o artifacts/host/VIRTEST.EXE tests/sh4cc_vir_test.c
+          python3 tools/sh4cc_package.py --target hh3 \
+            --input artifacts/host/virtest.hh3 \
+            --output artifacts/host/virtest-validated.hh3
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0,"tools")
+          from sh4cc_package import check_pe
+          check_pe("artifacts/host/VIRTEST.EXE")
+          print("PASS optimized VIR SH4BE NTOS PE32")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-compiled-hh3-and-ntos
+          path: |
+            artifacts/host/result.hh3
+            artifacts/host/RESULT.EXE
+            artifacts/host/virtest.hh3
+            artifacts/host/VIRTEST.EXE
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-benchmark-generated-edl
+          path: artifacts/bench-host/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-optimized-vir-edl
+          path: artifacts/host/vir-*.edl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-bootstrap-reference-edl
+          path: artifacts/host/result.edl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-host-x64-development
+          path: artifacts/host/sh4cc
+          if-no-files-found: error
+
+  hh3-and-ntos:
+    name: SH4BE HH3 and NTOS packaging smoke (GNU cross-toolchain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/classpaddev/hollyhock-3:v2.2.2
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.github_token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/NTOS_SH4
+          ref: fa4bf7a38c4c49d07b563d6033e7c3ab092a8eb7
+          path: dependencies/ntos
+      - name: Prepare SH4 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq python3
+          sh4a_nofpueb-elf-gcc --version | head -1
+      - name: Cross-build and verify standalone HH3
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/hh3
+          python3 tools/sh4cc_build.py --target hh3 \
+            --source examples/targets/hh3/smoke.c \
+            --output artifacts/hh3/sh4cc-smoke.hh3
+          sh4a_nofpueb-elf-readelf -h artifacts/hh3/sh4cc-smoke.hh3
+      - name: Cross-build and verify NTOS SH4BE EXE
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/ntos
+          python3 tools/sh4cc_build.py --target ntos \
+            --source examples/targets/ntos/smoke.c \
+            --output artifacts/ntos/SH4SMOKE.EXE \
+            --elf2ntx dependencies/ntos/tools/elf2ntx.py
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "tools")
+          from sh4cc_package import check_pe
+          check_pe("artifacts/ntos/SH4SMOKE.EXE")
+          print("PASS: real SH4BE PE32 Windows CE image")
+          PY
+      - name: GCC SH4A-NOFPU benchmark matrix O0 O1 O2 Os
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/gcc
+          for source in benchmarks/sh4cc/*.c; do
+            case_name="$(basename "$source" .c)"
+            for level in O0 O1 O2 Os; do
+              sh4a_nofpueb-elf-gcc "-$level" -ffreestanding -fno-builtin \
+                -fno-pic -fno-pie -fno-stack-protector \
+                -fno-unwind-tables -fno-asynchronous-unwind-tables \
+                -nostdlib -Wl,--build-id=none \
+                -T benchmarks/sh4cc/gcc.ld -Wl,-e,_main \
+                "$source" -lgcc -o "artifacts/gcc/${case_name}-${level}.elf"
+            done
+          done
+          sh4a_nofpueb-elf-readelf -h artifacts/gcc/loop_branch-O2.elf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-gcc-benchmark-elf
+          path: artifacts/gcc/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-hh3-smoke-not-compiler
+          path: artifacts/hh3/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-ntos-smoke-not-compiler
+          path: artifacts/ntos/
+          if-no-files-found: error
+
+  exword:
+    name: Toybox CLI EDL packaging smoke (GNU cross-toolchain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container:
+      image: ghcr.io/therainbowphoenix/gint-docker:main
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/Edelweiss
+          ref: 72633557214d2ccaae671717d821a1d4e2f230f9
+          path: dependencies/edelweiss
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/Exword-toybox
+          ref: 68c235692f02372df48ced50374a12b9a0a958b7
+          path: dependencies/toybox
+      - name: Install fxSDK EX-word toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch exword \
+            https://github.com/TheRainbowPhoenix/fxsdk-exword.git /tmp/fxsdk-src
+          cmake -S /tmp/fxsdk-src -B /tmp/fxsdk-build \
+            -DCMAKE_INSTALL_PREFIX=/tmp/fxsdk-exword \
+            -DFXLINK_DISABLE_SDL2=ON -DFXLINK_DISABLE_UDISKS2=ON
+          cmake --build /tmp/fxsdk-build --parallel 2
+          cmake --install /tmp/fxsdk-build
+          git clone --depth=1 https://github.com/brijohn/elf2d01.git /tmp/elf2d01
+          cc -O2 /tmp/elf2d01/elf2d01.c -o /tmp/fxsdk-exword/bin/elf2d01
+      - name: Install EX-word gint runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch exword \
+            https://github.com/TheRainbowPhoenix/gint-exword.git /tmp/gint-src
+          cmake -S /tmp/gint-src -B /tmp/gint-build \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/fxsdk-exword/lib/cmake/fxsdk/EXWORD.cmake \
+            -DCMAKE_INSTALL_PREFIX=/tmp/gint-exword \
+            -DCMAKE_MODULE_PATH=/tmp/fxsdk-exword/lib/cmake/fxsdk
+          cmake --build /tmp/gint-build --parallel 2
+          cmake --install /tmp/gint-build
+      - name: Link Toybox-compatible SH4BE EDL applet
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/edl
+          python3 tools/sh4cc_build.py --target edl \
+            --source examples/targets/edl/smoke.c \
+            --output artifacts/edl/sh4cc_target_smoke.edl \
+            --compiler-output artifacts/edl/sh4cc.edl \
+            --fxsdk /tmp/fxsdk-exword \
+            --edelweiss-sdk "$GITHUB_WORKSPACE/dependencies/edelweiss/sdk" \
+            --toybox-include "$GITHUB_WORKSPACE/dependencies/toybox/include"
+          sh-elf-readelf -h artifacts/edl/sh4cc_target_smoke.edl
+          sh-elf-readelf -h artifacts/edl/sh4cc.edl
+          sh-elf-size artifacts/edl/sh4cc.edl
+      - name: Build and package standalone EX-word D01 (gint smoke)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S examples/targets/d01 -B build/d01 \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/fxsdk-exword/lib/cmake/fxsdk/EXWORD.cmake \
+            -DCMAKE_PREFIX_PATH=/tmp/gint-exword \
+            -DELF2D01_EXECUTABLE=/tmp/fxsdk-exword/bin/elf2d01 \
+            '-DCMAKE_MODULE_PATH=/tmp/gint-exword/lib/cmake/fxsdk;/tmp/fxsdk-exword/lib/cmake/fxsdk'
+          cmake --build build/d01 --parallel 2
+          mkdir -p artifacts/d01
+          python3 tools/sh4cc_package.py --target d01 \
+            --input build/d01/sh4cc.d01 \
+            --output artifacts/d01/sh4cc-smoke.d01
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-standalone-d01-smoke-not-compiler
+          path: artifacts/d01/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-toybox-edl-smoke-not-compiler
+          path: artifacts/edl/sh4cc_target_smoke.edl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-toybox-compiler-edl
+          path: artifacts/edl/sh4cc.edl
+          if-no-files-found: error
+
+  ruk-execution:
+    name: RuK ewxord - execute advanced on-device C compiler and generated SH4
+    runs-on: ubuntu-24.04
+    needs: [host, hh3-and-ntos, exword]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/RuK
+          ref: 64994e99e96bc6cca59f28d30eddc800f3b51d5e
+          path: dependencies/ruk
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/Exword-toybox
+          ref: 68c235692f02372df48ced50374a12b9a0a958b7
+          path: dependencies/toybox
+      - uses: actions/download-artifact@v4
+        with:
+          name: sh4cc-toybox-edl-smoke-not-compiler
+          path: artifacts/edl
+      - uses: actions/download-artifact@v4
+        with:
+          name: sh4cc-toybox-compiler-edl
+          path: artifacts/edl
+      - uses: actions/download-artifact@v4
+        with:
+          name: sh4cc-hh3-smoke-not-compiler
+          path: artifacts/hh3
+      - uses: actions/download-artifact@v4
+        with:
+          name: sh4cc-compiled-hh3-and-ntos
+          path: artifacts/compiled
+      - uses: actions/download-artifact@v4
+        with:
+          name: sh4cc-benchmark-generated-edl
+          path: artifacts/bench-host
+      - uses: actions/download-artifact@v4
+        with:
+          name: sh4cc-gcc-benchmark-elf
+          path: artifacts/gcc
+      - uses: actions/download-artifact@v4
+        with:
+          name: sh4cc-optimized-vir-edl
+          path: artifacts/vir
+      - uses: actions/download-artifact@v4
+        with:
+          name: sh4cc-bootstrap-reference-edl
+          path: artifacts/reference
+      - name: Execute GCC-built apps and original sh4cc SH4 opcodes in RuK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic \
+            tests/sh4cc_emit_ruk_probe.c -o /tmp/sh4cc-emit-ruk-probe
+          mkdir -p artifacts/encoder
+          /tmp/sh4cc-emit-ruk-probe artifacts/encoder/sh4cc-raw-sh4be.bin
+          python3 tests/sh4cc_ruk_integration.py \
+            --ruk dependencies/ruk \
+            --edl artifacts/edl/sh4cc_target_smoke.edl \
+            --hh3 artifacts/hh3/sh4cc-smoke.hh3 \
+            --raw artifacts/encoder/sh4cc-raw-sh4be.bin \
+            --compiler-edl artifacts/edl/sh4cc.edl \
+            --source-file tests/sh4cc_bootstrap_input.c \
+            --vir-o0 artifacts/vir/vir-o0.edl \
+            --vir-o2 artifacts/vir/vir-o2.edl \
+            --generated-hh3 artifacts/compiled/result.hh3 \
+            --generated-hh3 artifacts/compiled/virtest.hh3 \
+            --generated-exe artifacts/compiled/RESULT.EXE \
+            --generated-exe artifacts/compiled/VIRTEST.EXE
+      - name: Run user-supplied advanced C corpus with real on-device optimizers O0 O1 O2
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/sh4cc_advanced_ruk_test.py \
+            --ruk dependencies/ruk \
+            --compiler artifacts/edl/sh4cc.edl \
+            --levels 0,1,2 \
+            --code-reference tests/sh4cc_advanced/legacy_o2_sha256.json \
+            --report artifacts/advanced-report/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sh4cc-advanced-ondevice-ruk-results
+          path: artifacts/advanced-report/results.json
+          if-no-files-found: warn
+      - name: Compile exact upstream Toybox C modules with host GCC and on-device sh4cc
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/sh4cc_toybox_upstream_test.py \
+            --toybox dependencies/toybox \
+            --out artifacts/toybox-tests
+          python3 tests/sh4cc_advanced_ruk_test.py \
+            --ruk dependencies/ruk \
+            --compiler artifacts/edl/sh4cc.edl \
+            --cases artifacts/toybox-tests \
+            --levels 0,1,2 \
+            --report artifacts/toybox-tests/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sh4cc-unmodified-toybox-parser-names
+          path: |
+            artifacts/toybox-tests/*.c
+            artifacts/toybox-tests/golden.json
+            artifacts/toybox-tests/origin.json
+            artifacts/toybox-tests/results.json
+          if-no-files-found: warn
+      - name: Run benchmark corpus in RuK and report GCC comparisons
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/sh4cc_benchmark.py \
+            --ruk dependencies/ruk \
+            --gcc artifacts/gcc \
+            --our artifacts/bench-host \
+            --report artifacts/benchmark-report
+          cat artifacts/benchmark-report/REPORT.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sh4cc-ruk-gcc-benchmark-results
+          path: artifacts/benchmark-report/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sh4cc-native-encoder-ruk-probe
+          path: artifacts/encoder/
+          if-no-files-found: error

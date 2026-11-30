@@ -1,0 +1,85 @@
+{
+  "description": "SH4AL-DSP integer/no-FPU benchmarks; same source is compiled by sh4cc bootstrap, shecc optimized-VIR SH4 backend, and GCC -O0/-O1/-O2/-Os. Sizes are .text section bytes, speed is RuK executed SH4 steps; these are not wall-clock device timings.",
+  "cases": [
+    {
+      "name": "const_arith",
+      "expected": 81,
+      "tier": "core"
+    },
+    {
+      "name": "loop_sum",
+      "expected": 120,
+      "tier": "core"
+    },
+    {
+      "name": "loop_branch",
+      "expected": 40,
+      "tier": "core"
+    },
+    {
+      "name": "nested_loop",
+      "expected": 90,
+      "tier": "core"
+    },
+    {
+      "name": "bitwise",
+      "expected": 40,
+      "tier": "core"
+    },
+    {
+      "name": "signed",
+      "expected": 14,
+      "tier": "core"
+    },
+    {
+      "name": "while_count",
+      "expected": 52,
+      "tier": "core"
+    },
+    {
+      "name": "divmod",
+      "expected": 40,
+      "tier": "advanced"
+    },
+    {
+      "name": "array_index",
+      "expected": 16,
+      "tier": "advanced"
+    },
+    {
+      "name": "function_call",
+      "expected": 22,
+      "tier": "advanced"
+    },
+    {
+      "name": "divmod_negative",
+      "expected": 23,
+      "tier": "advanced"
+    },
+    {
+      "name": "divmod_unsigned",
+      "expected": 87,
+      "tier": "advanced"
+    },
+    {
+      "name": "divmod_intmin",
+      "expected": 168,
+      "tier": "advanced"
+    },
+    {
+      "name": "unsigned_pow2",
+      "expected": 81,
+      "tier": "advanced"
+    },
+    {
+      "name": "shift_compare",
+      "expected": 45,
+      "tier": "advanced"
+    },
+    {
+      "name": "ssa_live_range_stress",
+      "expected": 205,
+      "tier": "advanced"
+    }
+  ]
+}

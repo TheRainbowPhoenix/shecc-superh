@@ -1,0 +1,102 @@
+name: Unified relocatable shecc SSA/VIR EDL under RuK
+
+on:
+  push:
+    branches: [sh4cc]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shecc-rv32-sh4-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  full-riscv-inside-sh4:
+    name: One relocatable SH4 EDL emits both RISC-V and SH4 via SSA/VIR
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/classpaddev/hollyhock-3:v2.2.2
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.github_token }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TheRainbowPhoenix/RuK
+          ref: 64994e99e96bc6cca59f28d30eddc800f3b51d5e
+          path: dependencies/ruk
+      - name: Install native host compiler, Python and Make in SH4 cross-toolchain image
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq gcc make python3
+      - name: Build original shecc frontend and RV32 backend on host
+        shell: bash
+        run: |
+          set -euo pipefail
+          make ARCH=riscv USE_QEMU=0 out/shecc
+          make ARCH=riscv USE_QEMU=0 sh4-vir
+          out/shecc --help >/dev/null || true
+          command -v sh4a_nofpueb-elf-gcc
+      - name: Cross-build full VIR-optimizing shecc SH4 backend as SH4 EDL
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/riscv-on-sh4
+          sh4a_nofpueb-elf-gcc -std=c99 -Os \
+            -ffunction-sections -fdata-sections \
+            -c tools/sh4cc_rv32_edl_bridge.c \
+            -o artifacts/riscv-on-sh4/bridge.o
+          sh4a_nofpueb-elf-gcc -std=c99 -Os -fwrapv \
+            -ffunction-sections -fdata-sections \
+            -DSH4CC_EDL_SMALL_ARENAS -DSH4CC_VIR_EXPERIMENT \
+            -Dmain=shecc_rv32_main \
+            -c src/main.c -o artifacts/riscv-on-sh4/shecc-full-vir-sh4.o
+          sh4a_nofpueb-elf-gcc -static -nostartfiles \
+            -Wl,--emit-relocs,--gc-sections,--allow-multiple-definition \
+            -Wl,-e,_edl_main -Wl,--section-start=.text=0x8c800000 \
+            artifacts/riscv-on-sh4/shecc-full-vir-sh4.o \
+            artifacts/riscv-on-sh4/bridge.o -lc -lgcc \
+            -o artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf
+          sh4a_nofpueb-elf-size artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf
+          sh4a_nofpueb-elf-objcopy --strip-debug \
+            artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf
+          python3 tools/sh4cc_rv32_native_pack.py \
+            artifacts/riscv-on-sh4/shecc-full-vir-sh4.elf \
+            artifacts/riscv-on-sh4/sh4cc-full-vir.edl \
+            --command sh4cc-vir \
+            --report artifacts/riscv-on-sh4/sh4-relocations.json
+      - name: Original shecc/RV32 O0/O2 runs inside SAME full VIR EDL
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/sh4cc_rv32_in_ruk.py \
+            --ruk dependencies/ruk \
+            --edl artifacts/riscv-on-sh4/sh4cc-full-vir.edl \
+            --host out/shecc \
+            --out artifacts/riscv-on-sh4/results.json
+      - name: Full original shecc SSA/VIR->SH4 optimized EDL executed in RuK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/sh4cc_native_vir_in_ruk.py \
+            --ruk dependencies/ruk \
+            --compiler-edl artifacts/riscv-on-sh4/sh4cc-full-vir.edl \
+            --host-sh4 out/shecc-sh4-vir \
+            --report artifacts/riscv-on-sh4/sh4-vir-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sh4cc-unified-relocatable-full-ssa-edl
+          path: |
+            artifacts/riscv-on-sh4/sh4cc-full-vir.edl
+            artifacts/riscv-on-sh4/sh4-vir-results.json
+            artifacts/riscv-on-sh4/sh4-relocations.json
+            artifacts/riscv-on-sh4/results.json
+          if-no-files-found: warn

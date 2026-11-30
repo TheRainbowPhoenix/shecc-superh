@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.24)
+project(sh4cc_edl_smoke LANGUAGES C ASM)
+if(NOT DEFINED EDELWEISS_SDK_DIR OR NOT IS_DIRECTORY "${EDELWEISS_SDK_DIR}")
+  message(FATAL_ERROR "Set EDELWEISS_SDK_DIR to pinned Edelweiss/sdk")
+endif()
+if(NOT DEFINED TOYBOX_INCLUDE_DIR OR NOT IS_DIRECTORY "${TOYBOX_INCLUDE_DIR}")
+  message(FATAL_ERROR "Set TOYBOX_INCLUDE_DIR to Exword-toybox/include")
+endif()
+include("${EDELWEISS_SDK_DIR}/GenerateEDL.cmake")
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/edl.ld" edl_script)
+set(marker "    .edl.meta 0 (INFO) : { KEEP(*(.edl.meta)) } :NONE")
+string(FIND "${edl_script}" "${marker}" at)
+if(at EQUAL -1)
+  message(FATAL_ERROR "Pinned Edelweiss SDK lacks .edl.meta marker")
+endif()
+string(REPLACE "${marker}" "${marker}\n    .edl.cmd 0 (INFO) : { KEEP(*(.edl.cmd)) } :NONE"
+  edl_script "${edl_script}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/edl.ld" "${edl_script}")
+set(SH4CC_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/smoke.c" CACHE FILEPATH "Toybox applet C source")
+add_edl(sh4cc_target_smoke "${SH4CC_SOURCE}")
+target_include_directories(sh4cc_target_smoke PRIVATE "${TOYBOX_INCLUDE_DIR}")
+
+# Compact advanced on-device SH4 compiler with -O0/-O1/-O2 in its C backend.
+# The older bootstrap source is retained for size/correctness comparisons.
+add_edl(sh4cc "${CMAKE_CURRENT_SOURCE_DIR}/sh4cc_advanced.c")
+target_include_directories(sh4cc PRIVATE "${TOYBOX_INCLUDE_DIR}")

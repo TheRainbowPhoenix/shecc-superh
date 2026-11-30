@@ -71,10 +71,20 @@
 #define MAX_IMPLICIT_ARRAY 256
 #define MAX_BB_PRED 128
 #define MAX_BB_DOM_SUCC 64
+#ifdef SH4CC_EDL_SMALL_ARENAS
+/* Small-input experimental shecc frontend/SSA target under RuK Toybox EDL.
+ * Bounds apply to the entire target buffer, never to an individual function.
+ */
+#define MAX_CODE 16384
+#define MAX_DATA 8192
+#define MAX_SYMTAB 8192
+#define MAX_STRTAB 8192
+#else
 #define MAX_CODE 262144
 #define MAX_DATA 262144
 #define MAX_SYMTAB 65536
 #define MAX_STRTAB 65536
+#endif
 #define MAX_HEADER 1024
 #define MAX_PROGRAM_HEADER 1024
 #define MAX_SECTION_HEADER 1024
@@ -107,9 +117,15 @@
 /* Default capacities for common data structures, with the arena sizes taken
  * from typical usage patterns.
  */
+#ifdef SH4CC_EDL_SMALL_ARENAS
+#define DEFAULT_ARENA_SIZE 8192
+#define SMALL_ARENA_SIZE 4096
+#define LARGE_ARENA_SIZE 16384
+#else
 #define DEFAULT_ARENA_SIZE 262144 /* 256 KiB - standard default */
 #define SMALL_ARENA_SIZE 65536    /* 64 KiB - for small allocations */
 #define LARGE_ARENA_SIZE 524288   /* 512 KiB - for token storage */
+#endif
 #define DEFAULT_FUNCS_SIZE 64
 #define DEFAULT_SRC_FILE_COUNT 8
 

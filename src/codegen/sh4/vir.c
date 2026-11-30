@@ -1,0 +1,1244 @@
+/*
+ * Experimental shecc VIR-to-SH4 EDL backend.
+ *
+ * The stage-0 host compiler supplies fully optimized, verified SSA graphs. This
+ * backend intentionally spills each SSA value to an SH4 stack slot. Only
+ * no-argument int main(void), no calls or global variables, is accepted until
+ * the native ABI and general register allocator are implemented.
+ *
+ * Unlike the separate sh4cc bootstrap, this path uses shecc's real lexer, C
+ * parser, SCCP/GVN/DCE/loop optimizers and verified VIR graph.
+ */
+#include "bootstrap.c"
+#include "formats.c"
+
+#define SH4_VIR_MAX_VALUES 192
+#define SH4_VIR_MAX_BLOCKS 128
+#define SH4_VIR_MAX_FIXUPS 512
+#define SH4_VIR_MAX_FRAME 4096
+#define SH4_VIR_MAX_FUNCS 8
+#define SH4_VIR_MAX_CALLS 64
+#define SH4_VIR_MAX_GLOBAL_FIXUPS 128
+#define SH4_VIR_MAX_GLOBAL_BYTES 4096
+
+typedef struct {
+    int site;
+    int target;
+} sh4_vir_fixup_t;
+
+typedef struct {
+    const char *name;
+    const vir_function_t *graph;
+    const vir_call_signature_t *signature;
+    int code_word;
+} sh4_vir_function_t;
+
+typedef struct {
+    int site;
+    const char *callee;
+} sh4_vir_callfix_t;
+
+typedef struct {
+    int site;
+    int byte_offset;
+} sh4_vir_globalfix_t;
+
+typedef struct {
+    sh4cc_compiler code;
+    int value_count;
+    int stack_root_base;
+    int scratch_base;
+    int stack_size;
+    int bank_count; /* Callee-saved R8-R12 cache up to 80 frame slots. */
+    int root_slots[SH4_VIR_MAX_VALUES]; /* Root ID -> sized stack allocation */
+    int root_count;
+    int block_words[SH4_VIR_MAX_BLOCKS];
+    sh4_vir_fixup_t fixups[SH4_VIR_MAX_FIXUPS];
+    int fixup_count;
+    int save_pr;
+    int pending_t_block; /* A terminal VIR comparison already sets SH4 T. */
+    int save_r13;        /* Block-local SSA allocator uses preserved R13. */
+    unsigned char fast_value[SH4_VIR_MAX_VALUES];
+    sh4_vir_function_t functions[SH4_VIR_MAX_FUNCS];
+    int function_count;
+    sh4_vir_callfix_t callfix[SH4_VIR_MAX_CALLS];
+    int call_count;
+    sh4_vir_globalfix_t globalfix[SH4_VIR_MAX_GLOBAL_FIXUPS];
+    int global_count;
+} sh4_vir_state_t;
+
+static sh4_vir_state_t sh4_vir_state;
+
+static int sh4_vir_supported_type(vir_type_t type)
+{
+    return type == VIR_TYPE_I1 || type == VIR_TYPE_I8 || type == VIR_TYPE_I16 ||
+           type == VIR_TYPE_I32 || type == VIR_TYPE_PTR;
+}
+
+static int sh4_vir_add_fixup(sh4_vir_state_t *s, int site, int target)
+{
+    if (site < 0 || target < 0 || target >= SH4_VIR_MAX_BLOCKS ||
+        s->fixup_count >= SH4_VIR_MAX_FIXUPS) {
+        sc_fail(&s->code, "VIR SH4 branch/fixup limit exceeded");
+        return -1;
+    }
+    s->fixups[s->fixup_count].site = site;
+    s->fixups[s->fixup_count++].target = target;
+    return 0;
+}
+
+/* R2 is reserved for frame-slot address calculations; r0 and r1 remain live. */
+static void sh4_vir_address(sh4_vir_state_t *s, int slot)
+{
+    sh4cc_compiler *c = &s->code;
+    int bytes = slot * 4;
+
+    if (slot < 0 || bytes >= s->stack_size) {
+        sc_fail(c, "SH4 VIR stack slot out of range");
+        return;
+    }
+    sc_emit(c, sh4_mov_rr(14, 2));
+    while (bytes > 127) {
+        sc_emit(c, sh4_add_imm8(2, 127));
+        bytes -= 127;
+    }
+    if (bytes)
+        sc_emit(c, sh4_add_imm8(2, bytes));
+}
+
+static void sh4_vir_load_slot(sh4_vir_state_t *s, int slot)
+{
+    sh4cc_compiler *c = &s->code;
+
+    if (slot >= 0 && slot < 16) {
+        sc_emit(c, (uint16_t) (0x50e0u | slot));
+        return;
+    }
+    if (slot >= 16 && ((slot >> 4) - 1) < s->bank_count) {
+        int reg = 8 + (slot >> 4) - 1;
+        sc_emit(c, (uint16_t) (0x5000u | (reg << 4) | (slot & 15)));
+        return;
+    }
+    sh4_vir_address(s, slot);
+    sc_emit(c, sh4_movl_load(2, 0));
+}
+
+static void sh4_vir_store_slot(sh4_vir_state_t *s, int slot)
+{
+    sh4cc_compiler *c = &s->code;
+
+    if (slot >= 0 && slot < 16) {
+        sc_emit(c, (uint16_t) (0x1e00u | slot));
+        return;
+    }
+    if (slot >= 16 && ((slot >> 4) - 1) < s->bank_count) {
+        int reg = 8 + (slot >> 4) - 1;
+        sc_emit(c, (uint16_t) (0x1000u | (reg << 8) | (slot & 15)));
+        return;
+    }
+    sh4_vir_address(s, slot);
+    sc_emit(c, sh4_movl_store(0, 2));
+}
+
+/* Signed 8-bit constants can be materialized in one SH4 instruction. */
+static bool sh4_vir_inline_constant(const vir_value_t *v)
+{
+    uint32_t value;
+
+    if (!v || v->opcode != VIR_OP_CONST)
+        return false;
+    value = (uint32_t) v->constant;
+    return value <= 127u || value >= 0xffffff80u;
+}
+
+/* A short PC-relative literal island is faster and smaller than the nine
+ * shift/OR instructions needed to synthesize a 32-bit SH4 immediate. The
+ * unconditional BRA skips over the aligned literal data, so no branch or
+ * fall-through path ever decodes that data as instructions. The MOV.L
+ * displacement is computed locally and stays valid if the whole EDL moves.
+ */
+static void sh4_vir_const(sh4_vir_state_t *s, uint32_t value)
+{
+    sh4cc_compiler *c = &s->code;
+    if (value <= 127u || value >= 0xffffff80u) {
+        sc_const(c, value);
+        return;
+    }
+    int site = sc_emit(c, 0xd000); /* mov.l @(disp8,PC),r0 */
+    int skip = sc_bra(c, -1);      /* BRA plus safe NOP delay slot */
+    if (c->length & 1)
+        sc_emit(c, sh4_nop()); /* literal must be 4-byte aligned */
+    int literal = c->length;
+    sc_emit(c, (uint16_t) (value >> 16));
+    sc_emit(c, (uint16_t) value);
+    int base = (site * 2 + 4) & -4;
+    int displacement = (literal * 2 - base) / 4;
+    if (site < 0 || displacement < 0 || displacement > 255)
+        sc_fail(c, "SH4 literal island outside MOV.L PC reach");
+    else
+        c->words[site] = (uint16_t) (0xd000u | displacement);
+    sc_patch(c, skip, c->length);
+}
+
+static void sh4_vir_load(sh4_vir_state_t *s, const vir_value_t *value)
+{
+    if (!value || value->id < 0 || value->id >= s->value_count) {
+        sc_fail(&s->code, "invalid VIR SSA operand");
+        return;
+    }
+    if (sh4_vir_inline_constant(value)) {
+        sh4_vir_const(s, (uint32_t) value->constant);
+        return;
+    }
+    if (s->fast_value[value->id]) {
+        sc_emit(&s->code, sh4_mov_rr(13, 0));
+        return;
+    }
+    sh4_vir_load_slot(s, value->id);
+}
+
+static void sh4_vir_prologue(sh4_vir_state_t *s)
+{
+    sh4cc_compiler *c = &s->code;
+    int size = s->stack_size;
+
+    sc_emit(c, 0x2fe6); /* mov.l r14,@-r15 */
+    if (s->save_pr)
+        sc_emit(c, 0x4f22); /* sts.l pr,@-r15 */
+    if (s->save_r13)
+        sc_emit(c, 0x2fd6); /* mov.l r13,@-r15 */
+    for (int reg = 8; reg < 8 + s->bank_count; reg++)
+        sc_emit(c, (uint16_t) (0x2f06u | (reg << 4))); /* save bank */
+    while (size > 0) {
+        int part = size > 128 ? 128 : size;
+
+        sc_emit(c, sh4_add_imm8(15, -part));
+        size -= part;
+    }
+    sc_emit(c, sh4_mov_rr(15, 14));
+
+    /* SH4 @(disp4,Rm) encodes 16 consecutive 32-bit frame slots in one
+     * instruction. Five preserved bank registers make 80 additional slots
+     * single-instruction loads/stores instead of address calculations.
+     */
+    for (int bank = 0; bank < s->bank_count; bank++) {
+        int reg = 8 + bank;
+        int bytes = 64 * (bank + 1);
+        sc_emit(c, sh4_mov_rr(14, reg));
+        while (bytes > 127) {
+            sc_emit(c, sh4_add_imm8(reg, 127));
+            bytes -= 127;
+        }
+        if (bytes)
+            sc_emit(c, sh4_add_imm8(reg, bytes));
+    }
+}
+
+static void sh4_vir_epilogue(sh4_vir_state_t *s)
+{
+    sh4cc_compiler *c = &s->code;
+    int size = s->stack_size;
+
+    sc_emit(c, sh4_mov_rr(14, 15));
+    while (size > 0) {
+        int part = size > 127 ? 127 : size;
+
+        sc_emit(c, sh4_add_imm8(15, part));
+        size -= part;
+    }
+    for (int reg = 7 + s->bank_count; reg >= 8; reg--)
+        sc_emit(c, (uint16_t) (0x60f6u | (reg << 8))); /* restore bank */
+    if (s->save_r13)
+        sc_emit(c, 0x6df6); /* mov.l @r15+,r13 */
+    if (s->save_pr)
+        sc_emit(c, 0x4f26); /* lds.l @r15+,pr */
+    /* RTS computes the return address from PR before executing its delay slot.
+     * Restoring preserved R14 is independent of that address and is a legal SH4
+     * delay-slot operation. This deletes one executed NOP and one 16-bit word
+     * from every emitted return.
+     */
+    sc_emit(c, sh4_rts());
+    sc_emit(c, 0x6ef6); /* mov.l @r15+,r14 (RTS delay slot) */
+}
+
+/* Patch one short SH4 conditional branch (BF/BT, PC+4 relative). */
+static void sh4_vir_patch8(sh4cc_compiler *c,
+                           int site,
+                           uint16_t opcode,
+                           int target)
+{
+    int delta = target - site - 2;
+
+    if (site < 0 || site >= c->length || delta < -128 || delta > 127) {
+        sc_fail(c, "SH4 conditional branch exceeds 256 byte range");
+        return;
+    }
+    c->words[site] = (uint16_t) (opcode | (delta & 255));
+}
+
+/* Software restoring division, 32 iterations, no FPU or runtime helper.
+ *
+ * Input: R4 = dividend, R5 = divisor. R0/R1 are free for signs. Work: R2 = 33rd
+ * remainder bit, R3 = quotient,
+ *        R6 = remainder, R7 = iteration count.
+ * Result: R0 = quotient or remainder, as requested.
+ *
+ * The overflow bit from ROTCL is essential when the divisor has its high bit
+ * set: a 33-bit remainder may be >= divisor even if its low 32 bits are not.
+ * Both INT_MIN's unsigned magnitude and signed remainder rules are handled
+ * without negating a signed C int in the host compiler. Division by zero, like
+ * C, is not specified by this backend.
+ */
+static void sh4_vir_divide(sh4cc_compiler *c, vir_opcode_t op)
+{
+    bool signed_div = op == VIR_OP_SDIV || op == VIR_OP_SREM;
+    bool modulo = op == VIR_OP_SREM || op == VIR_OP_UREM;
+    int skip_num = -1, skip_den = -1;
+    int loop, compare_pass, overflow_pass, skip_sub, sub_at, end_at;
+    int return_positive = -1;
+
+    if (signed_div) {
+        sc_emit(c, sh4_mov_imm8(0, 0)); /* R0: dividend negative flag */
+        sc_emit(c, 0x4411);             /* cmp/pz R4 */
+        skip_num = sc_emit(c, 0x8900);  /* bt positive */
+        sc_emit(c, sh4_mov_imm8(0, 1));
+        sc_emit(c, 0x644b); /* neg R4,R4 */
+        sh4_vir_patch8(c, skip_num, 0x8900, c->length);
+
+        sc_emit(c, sh4_mov_imm8(1, 0)); /* R1: divisor negative flag */
+        sc_emit(c, 0x4511);             /* cmp/pz R5 */
+        skip_den = sc_emit(c, 0x8900);
+        sc_emit(c, sh4_mov_imm8(1, 1));
+        sc_emit(c, 0x655b); /* neg R5,R5 */
+        sh4_vir_patch8(c, skip_den, 0x8900, c->length);
+    }
+    sc_emit(c, sh4_mov_imm8(3, 0));  /* unsigned quotient */
+    sc_emit(c, sh4_mov_imm8(6, 0));  /* unsigned remainder */
+    sc_emit(c, sh4_mov_imm8(7, 32)); /* bit count */
+
+    loop = c->length;
+    sc_emit(c, 0x4400); /* shll R4: dividend's next top bit enters T */
+    sc_emit(c, 0x4624); /* rotcl R6: rem=(rem<<1)|T; T=overflow */
+    sc_emit(c, 0x0229); /* movt R2: overflow of 33-bit remainder */
+    sc_emit(c, 0x4300); /* shll R3: prepare next quotient bit */
+    sc_emit(c, 0x3652); /* cmp/hs R5,R6: unsigned remainder >= divisor */
+    compare_pass = sc_emit(c, 0x8900);  /* bt subtract */
+    sc_emit(c, 0x2228);                 /* tst R2,R2 */
+    overflow_pass = sc_emit(c, 0x8b00); /* bf subtract if 33rd bit */
+    skip_sub = sc_bra(c, -1);
+    sub_at = c->length;
+    sc_emit(c, 0x3658); /* sub R5,R6 */
+    sc_emit(c, 0x7301); /* add #1,R3 */
+    end_at = c->length;
+    sh4_vir_patch8(c, compare_pass, 0x8900, sub_at);
+    sh4_vir_patch8(c, overflow_pass, 0x8b00, sub_at);
+    sc_patch(c, skip_sub, end_at);
+    sc_emit(c, 0x4710); /* dt R7: T=1 when zero */
+    {
+        int branch = sc_emit(c, 0x8b00); /* bf loop while count != 0 */
+        sh4_vir_patch8(c, branch, 0x8b00, loop);
+    }
+
+    if (signed_div) {
+        if (modulo) {
+            sc_emit(c, 0x2008); /* tst R0,R0 */
+            return_positive = sc_emit(c, 0x8900);
+            sc_emit(c, 0x666b); /* neg R6,R6 */
+        } else {
+            sc_emit(c, sh4_mov_rr(0, 2));
+            sc_emit(c, 0x221a); /* xor R1,R2 */
+            sc_emit(c, 0x2228); /* tst R2,R2 */
+            return_positive = sc_emit(c, 0x8900);
+            sc_emit(c, 0x633b); /* neg R3,R3 */
+        }
+        sh4_vir_patch8(c, return_positive, 0x8900, c->length);
+    }
+    sc_emit(c, sh4_mov_rr(modulo ? 6 : 3, 0));
+}
+
+/* Select single-word SH4 immediate forms instead of a spilled second input. No
+ * T-bit state crosses operations: every comparison consumes its result
+ * immediately with MOVT and stores the boolean SSA value.
+ */
+static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
+{
+    sh4cc_compiler *c = &s->code;
+    uint32_t u;
+    int64_t signed_value, delta;
+
+    if (!v->op1 || v->op1->opcode != VIR_OP_CONST)
+        return false;
+    u = (uint32_t) v->op1->constant;
+    signed_value = (int32_t) u;
+
+    /* C signed division truncates toward zero, not negative infinity. For a
+     * positive power-of-two divisor d <= 128:
+     *
+     *   quotient = (x + (x < 0 ? d-1 : 0)) >> log2(d).
+     *   remainder = x - (quotient << log2(d)).
+     *
+     * Biasing negative x before SHAD avoids its floor-division rounding,
+     * including INT_MIN. No 32-iteration software divide or FPU is needed.
+     * Restrict d<=128 so the bias fits a single SH4 ADD #imm8.
+     */
+    if ((v->opcode == VIR_OP_SDIV || v->opcode == VIR_OP_SREM) && u &&
+        u <= 128u && !(u & (u - 1))) {
+        int bits = 0;
+        for (uint32_t x = u; x > 1; x >>= 1)
+            bits++;
+        if (u == 1) {
+            if (v->opcode == VIR_OP_SDIV)
+                sh4_vir_load(s, v->op0);
+            else
+                sc_emit(c, sh4_mov_imm8(0, 0));
+            return true;
+        }
+        sh4_vir_load(s, v->op0);
+        if (v->opcode == VIR_OP_SREM)
+            sc_emit(c, sh4_mov_rr(0, 3));     /* save original dividend */
+        sc_emit(c, 0x4011);                   /* cmp/pz r0 */
+        int nonnegative = sc_emit(c, 0x8900); /* bt no-bias */
+        sc_emit(c, sh4_add_imm8(0, (int) u - 1));
+        sh4_vir_patch8(c, nonnegative, 0x8900, c->length);
+        sc_emit(c, sh4_mov_imm8(1, -bits));
+        sc_emit(c, 0x401c); /* shad r1,r0: signed right shift */
+        if (v->opcode == VIR_OP_SREM) {
+            sc_emit(c, sh4_mov_imm8(1, bits));
+            sc_emit(c, 0x401c);           /* shad r1,r0: quotient << bits */
+            sc_emit(c, 0x600b);           /* neg r0,r0 */
+            sc_emit(c, sh4_add_rr(3, 0)); /* remainder = x - q*d */
+        }
+        return true;
+    }
+
+    /* Power-of-two unsigned division and remainder are native SH4 shifts and a
+     * single AND immediate, not a 32-iteration software divider. Invariant
+     * small powers of two are common in array/index arithmetic.
+     */
+    if (u && !(u & (u - 1)) && v->opcode == VIR_OP_UDIV) {
+        int shift = 0;
+        for (uint32_t x = u; x > 1; x >>= 1)
+            shift++;
+        sh4_vir_load(s, v->op0);
+        if (shift >= 16) {
+            sc_emit(c, 0x4029); /* shlr16 r0 */
+            shift -= 16;
+        }
+        if (shift >= 8) {
+            sc_emit(c, 0x4019); /* shlr8 r0 */
+            shift -= 8;
+        }
+        while (shift >= 2) {
+            sc_emit(c, 0x4009); /* shlr2 r0 */
+            shift -= 2;
+        }
+        if (shift)
+            sc_emit(c, 0x4001); /* shlr r0 */
+        return true;
+    }
+    if (u && u <= 256 && !(u & (u - 1)) && v->opcode == VIR_OP_UREM) {
+        sh4_vir_load(s, v->op0);
+        sc_emit(c, (uint16_t) (0xc900u | (u - 1))); /* and #mask,r0 */
+        return true;
+    }
+    if (v->opcode == VIR_OP_ADD || v->opcode == VIR_OP_SUB) {
+        delta = v->opcode == VIR_OP_ADD ? signed_value : -signed_value;
+        if (delta < -128 || delta > 127)
+            return false;
+        sh4_vir_load(s, v->op0);
+        sc_emit(c, sh4_add_imm8(0, (int) delta));
+        return true;
+    }
+    if (v->opcode == VIR_OP_EQ && signed_value >= -128 && signed_value <= 127) {
+        sh4_vir_load(s, v->op0);
+        sc_emit(c, (uint16_t) (0x8800u | (u & 255u))); /* cmp/eq #imm,r0 */
+        sc_emit(c, 0x0029);                            /* movt r0 */
+        return true;
+    }
+    if (u > 255u)
+        return false;
+    if (v->opcode == VIR_OP_BITAND || v->opcode == VIR_OP_BITOR ||
+        v->opcode == VIR_OP_BITXOR) {
+        uint16_t opcode = v->opcode == VIR_OP_BITAND  ? 0xc900u
+                          : v->opcode == VIR_OP_BITOR ? 0xcb00u
+                                                      : 0xca00u;
+        sh4_vir_load(s, v->op0);
+        sc_emit(c, (uint16_t) (opcode | u));
+        return true;
+    }
+    return false;
+}
+
+/* Produce a position-independent address into the image's global/constant
+ * region. SH4 MOVA gives the 4-byte-aligned PC base; a relative displacement
+ * patched after code generation reaches both globals and read-only literals. No
+ * absolute pointer relocation is needed in the generated Toybox module.
+ */
+static void sh4_vir_image_address(sh4_vir_state_t *s, int byte_offset)
+{
+    sh4cc_compiler *c = &s->code;
+    if (byte_offset < 0 || s->global_count >= SH4_VIR_MAX_GLOBAL_FIXUPS) {
+        sc_fail(c, "SH4 image address fixup capacity exceeded");
+        return;
+    }
+    int site = sc_emit(c, 0xc700); /* mova @(0,PC),r0 */
+    sc_emit(c, sh4_mov_rr(0, 1));
+    sc_emit(c, sh4_mov_imm8(0, 0));
+    for (int i = 0; i < 4; i++) {
+        sc_emit(c, 0x4018); /* shll8 r0 */
+        sc_emit(c, 0xcb00); /* or #byte,r0; patch after all functions */
+    }
+    sc_emit(c, sh4_add_rr(1, 0));
+    s->globalfix[s->global_count].site = site;
+    s->globalfix[s->global_count++].byte_offset = byte_offset;
+}
+
+/* Compare/branch fusion: a comparison whose only SSA use is the terminator does
+ * not need MOVT, a memory spill, a reload or TST. Keep the condition directly
+ * in SH4's T flag and consume it with BT before any subsequent edge-copy
+ * instructions can overwrite T. No value needed on a successor or by another
+ * instruction is eligible.
+ */
+static bool sh4_vir_terminal_compare(sh4_vir_state_t *s, const vir_value_t *v)
+{
+    const vir_block_t *b = v->block;
+    if (!b || b->terminator != VIR_TERM_BRANCH || b->branch_condition != v ||
+        b->tail != v || !v->uses || v->uses->next ||
+        v->uses->kind != VIR_USE_BRANCH ||
+        (b->last_effect && b->last_effect->order > v->order) ||
+        (v->opcode != VIR_OP_EQ && v->opcode != VIR_OP_SLT &&
+         v->opcode != VIR_OP_ULT))
+        return false;
+    sh4cc_compiler *c = &s->code;
+    sh4_vir_load(s, v->op0);
+    if (v->opcode == VIR_OP_EQ && sh4_vir_inline_constant(v->op1)) {
+        sc_emit(c, (uint16_t) (0x8800u | ((uint32_t) v->op1->constant & 255u)));
+    } else {
+        sc_emit(c, sh4_mov_rr(0, 1));
+        sh4_vir_load(s, v->op1);
+        sc_emit(c, v->opcode == VIR_OP_EQ    ? 0x3100
+                   : v->opcode == VIR_OP_SLT ? 0x3017
+                                             : 0x3016);
+    }
+    s->pending_t_block = b->id;
+    return true;
+}
+
+/* Materialize SSA integer values and spill at each definition. */
+static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
+{
+    sh4cc_compiler *c = &s->code;
+    if (!v || c->error)
+        return;
+    if (v->id < 0 || v->id >= s->value_count ||
+        !sh4_vir_supported_type(v->type)) {
+        sc_fail(c, "unsupported VIR integer width or value id");
+        return;
+    }
+
+    if (v->is_block_param || v->opcode == VIR_OP_PARAM ||
+        v->opcode == VIR_OP_LOAD || v->opcode == VIR_OP_CALL)
+        return;
+    if (sh4_vir_inline_constant(v))
+        return;
+    if (sh4_vir_terminal_compare(s, v))
+        return;
+
+    switch (v->opcode) {
+    case VIR_OP_CONST:
+        sh4_vir_const(s, (uint32_t) v->constant);
+        break;
+    case VIR_OP_GLOBAL_ADDR: {
+        if (!v->addr || v->addr->kind != VIR_ADDRESS_GLOBAL || !v->addr->name ||
+            s->global_count >= SH4_VIR_MAX_GLOBAL_FIXUPS) {
+            sc_fail(c, "SH4 global address lacks metadata or fixup capacity");
+            return;
+        }
+        int offset = vir_frontend_global_offset(v->addr->name, NULL);
+        if (offset < 0 || (unsigned) offset + v->addr->size > c->global_bytes) {
+            sc_fail(c, "SH4 global address outside allocated image");
+            return;
+        }
+
+        sh4_vir_image_address(s, offset);
+        break;
+    }
+    case VIR_OP_RODATA_ADDR:
+        /* VIR_RODATA_ADDR.constant is a byte offset into the original
+         * frontend-owned elf_rodata pool, not a pointer in the host.
+         */
+        if (v->constant >= c->rodata_bytes) {
+            sc_fail(c, "SH4 string/constant-table offset is out of range");
+            return;
+        }
+        sh4_vir_image_address(
+            s, (int) (c->global_bytes + (unsigned int) v->constant));
+        break;
+    case VIR_OP_STACK_ADDR:
+        if (!v->addr || v->addr->kind != VIR_ADDRESS_STACK ||
+            v->addr->slot >= SH4_VIR_MAX_VALUES) {
+            sc_fail(c, "invalid stack address root");
+            return;
+        }
+        int slot = (int) v->addr->slot;
+        if (slot < 0 || slot >= SH4_VIR_MAX_VALUES || s->root_slots[slot] < 0) {
+            sc_fail(c, "missing allocated SH4 stack object");
+            return;
+        }
+        sh4_vir_address(s, s->root_slots[slot]);
+        sc_emit(c, sh4_mov_rr(2, 0));
+        break;
+    case VIR_OP_NEG:
+    case VIR_OP_BITNOT:
+    case VIR_OP_ZEXT:
+    case VIR_OP_SEXT:
+    case VIR_OP_TRUNC:
+    case VIR_OP_PTRTOINT:
+    case VIR_OP_INTTOPTR:
+        sh4_vir_load(s, v->op0);
+        if (v->opcode == VIR_OP_NEG)
+            sc_emit(c, 0x600b);
+        else if (v->opcode == VIR_OP_BITNOT)
+            sc_emit(c, 0x6007);
+        else if (v->opcode == VIR_OP_SEXT) {
+            int bits = vir_integer_type_width(v->op0->type);
+
+            if (bits == 8)
+                sc_emit(c, 0x600e); /* exts.b r0,r0 */
+            else if (bits == 16)
+                sc_emit(c, 0x600f); /* exts.w r0,r0 */
+            else if (bits != 32 && bits != 0)
+                sc_fail(c, "unsupported VIR sign extension");
+        } else if (v->opcode == VIR_OP_ZEXT || v->opcode == VIR_OP_TRUNC) {
+            vir_type_t narrow =
+                v->opcode == VIR_OP_ZEXT ? v->op0->type : v->type;
+
+            if (narrow == VIR_TYPE_I1)
+                sc_emit(c, 0xc901); /* and #1,r0 */
+            else if (narrow == VIR_TYPE_I8)
+                sc_emit(c, 0x600c); /* extu.b r0,r0 */
+            else if (narrow == VIR_TYPE_I16)
+                sc_emit(c, 0x600d); /* extu.w r0,r0 */
+        }
+        break;
+    case VIR_OP_ADD:
+    case VIR_OP_SUB:
+    case VIR_OP_MUL:
+    case VIR_OP_SDIV:
+    case VIR_OP_UDIV:
+    case VIR_OP_SREM:
+    case VIR_OP_UREM:
+    case VIR_OP_BITAND:
+    case VIR_OP_BITOR:
+    case VIR_OP_BITXOR:
+    case VIR_OP_SHL:
+    case VIR_OP_ASHR:
+    case VIR_OP_LSHR:
+    case VIR_OP_EQ:
+    case VIR_OP_SLT:
+    case VIR_OP_ULT:
+    case VIR_OP_PTRADD:
+        if (sh4_vir_binary_immediate(s, v))
+            break;
+        sh4_vir_load(s, v->op0);
+        sc_emit(c, sh4_mov_rr(0, 1));
+        sh4_vir_load(s, v->op1);
+        switch (v->opcode) {
+        case VIR_OP_ADD:
+        case VIR_OP_PTRADD:
+            sc_emit(c, sh4_add_rr(1, 0));
+            break;
+        case VIR_OP_SUB:
+            sc_binary(c, '-');
+            break;
+        case VIR_OP_MUL:
+            sc_binary(c, '*');
+            break;
+        case VIR_OP_SDIV:
+        case VIR_OP_UDIV:
+        case VIR_OP_SREM:
+        case VIR_OP_UREM:
+            sc_emit(c, sh4_mov_rr(1, 4));
+            sc_emit(c, sh4_mov_rr(0, 5));
+            sh4_vir_divide(c, v->opcode);
+            break;
+        case VIR_OP_BITAND:
+            sc_binary(c, '&');
+            break;
+        case VIR_OP_BITOR:
+            sc_binary(c, '|');
+            break;
+        case VIR_OP_BITXOR:
+            sc_binary(c, '^');
+            break;
+        case VIR_OP_SHL:
+        case VIR_OP_ASHR:
+        case VIR_OP_LSHR:
+            /* SHAD is signed, SHLD logical; negative counts shift right. The
+             * two-operand SH4 form operates on R1 and returns it in R0.
+             */
+            if (v->opcode != VIR_OP_SHL)
+                sc_emit(c, 0x600b); /* neg r0,r0 */
+            sc_emit(c, v->opcode == VIR_OP_ASHR ? 0x410c : 0x410d);
+            sc_emit(c, sh4_mov_rr(1, 0));
+            break;
+        case VIR_OP_ULT:
+            sc_emit(c, 0x3016); /* cmp/hi R1,R0: RHS > LHS unsigned */
+            sc_emit(c, 0x0029); /* movt r0 */
+            break;
+        case VIR_OP_EQ:
+            sc_binary(c, T_EQ);
+            break;
+        case VIR_OP_SLT:
+            sc_binary(c, '<');
+            break;
+        default:
+            break;
+        }
+        break;
+    default:
+        sc_fail(c, "VIR operation not implemented for SH4");
+        return;
+    }
+    if (s->fast_value[v->id])
+        sc_emit(c, sh4_mov_rr(0, 13));
+    else
+        sh4_vir_store_slot(s, v->id);
+}
+
+static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
+{
+    sh4cc_compiler *c = &s->code;
+
+    if (vir_effect_is_load(effect->kind)) {
+        if (!effect->result || !effect->address) {
+            sc_fail(c, "malformed VIR load effect");
+            return;
+        }
+        sh4_vir_load(s, effect->address);
+        switch (effect->result->type) {
+        case VIR_TYPE_I1:
+        case VIR_TYPE_I8:
+            sc_emit(c, 0x6000); /* mov.b @r0,r0, sign-extended */
+            break;
+        case VIR_TYPE_I16:
+            sc_emit(c, 0x6001); /* mov.w @r0,r0, sign-extended */
+            break;
+        case VIR_TYPE_I32:
+        case VIR_TYPE_PTR:
+            sc_emit(c, sh4_movl_load(0, 0));
+            break;
+        default:
+            sc_fail(c, "unsupported SH4 typed load");
+            return;
+        }
+        sh4_vir_store_slot(s, effect->result->id);
+    } else if (vir_effect_is_store(effect->kind)) {
+        if (!effect->address || !effect->stored_value) {
+            sc_fail(c, "malformed VIR store effect");
+            return;
+        }
+        sh4_vir_load(s, effect->stored_value);
+        sc_emit(c, sh4_mov_rr(0, 1));
+        sh4_vir_load(s, effect->address);
+        switch (effect->stored_value->type) {
+        case VIR_TYPE_I1:
+        case VIR_TYPE_I8:
+            sc_emit(c, 0x2010); /* mov.b r1,@r0 */
+            break;
+        case VIR_TYPE_I16:
+            sc_emit(c, 0x2011); /* mov.w r1,@r0 */
+            break;
+        case VIR_TYPE_I32:
+        case VIR_TYPE_PTR:
+            sc_emit(c, sh4_movl_store(1, 0));
+            break;
+        default:
+            sc_fail(c, "unsupported SH4 typed store");
+            return;
+        }
+    } else if (effect->kind == VIR_EFFECT_CALL) {
+        if (!effect->callee || effect->callee_value || effect->arg_count < 0 ||
+            effect->arg_count > 4 || s->call_count >= SH4_VIR_MAX_CALLS ||
+            (effect->signature && effect->signature->is_variadic)) {
+            sc_fail(c, "SH4 needs direct calls with <=4 scalar arguments");
+            return;
+        }
+        for (int i = 0; i < effect->arg_count; i++) {
+            if (!effect->args[i] ||
+                !sh4_vir_supported_type(effect->args[i]->type)) {
+                sc_fail(c, "unsupported SH4 argument type");
+                return;
+            }
+            sh4_vir_load(s, effect->args[i]);
+            sc_emit(c, sh4_mov_rr(0, 4 + i));
+        }
+        int site = sc_emit(c, 0xb000); /* bsr callee */
+        sc_emit(c, sh4_nop());         /* delay slot */
+        s->callfix[s->call_count].site = site;
+        s->callfix[s->call_count++].callee = effect->callee;
+        if (effect->result)
+            sh4_vir_store_slot(s, effect->result->id);
+    } else {
+        sc_fail(c, "unsupported VIR memory effect or indirect SH4 call");
+    }
+}
+
+/* Store each SSA edge argument to a staging slot first, so parallel phi copies
+ * cannot overwrite a source value needed by a later edge argument.
+ */
+static void sh4_vir_edge_copies(sh4_vir_state_t *s, const vir_edge_t *edge)
+{
+    const vir_value_t *param;
+
+    if (!edge) {
+        sc_fail(&s->code, "missing VIR control-flow edge");
+        return;
+    }
+    if (edge->arg_count < 0 || edge->arg_count > SH4_VIR_MAX_VALUES) {
+        sc_fail(&s->code, "too many VIR edge arguments");
+        return;
+    }
+    for (int i = 0; i < edge->arg_count; i++) {
+        sh4_vir_load(s, edge->args[i]);
+        sh4_vir_store_slot(s, s->scratch_base + i);
+    }
+
+    param = edge->to->params;
+    for (int i = 0; i < edge->arg_count; i++) {
+        if (!param) {
+            sc_fail(&s->code, "VIR edge and block argument count mismatch");
+            return;
+        }
+        sh4_vir_load_slot(s, s->scratch_base + i);
+        sh4_vir_store_slot(s, param->id);
+        param = param->param_next;
+    }
+    if (param)
+        sc_fail(&s->code, "missing VIR phi arguments");
+}
+
+static void sh4_vir_jump(sh4_vir_state_t *s, const vir_edge_t *edge)
+{
+    int site;
+
+    if (!edge) {
+        sc_fail(&s->code, "missing VIR jump target");
+        return;
+    }
+    sh4_vir_edge_copies(s, edge);
+    site = sc_bra(&s->code, -1);
+    sh4_vir_add_fixup(s, site, edge->to->id);
+}
+
+static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
+{
+    sh4cc_compiler *c = &s->code;
+    const vir_value_t *v = block->head;
+    const vir_effect_t *e = block->effects;
+
+    if (block->id < 0 || block->id >= SH4_VIR_MAX_BLOCKS) {
+        sc_fail(c, "VIR block id outside SH4 range");
+        return;
+    }
+    s->block_words[block->id] = c->length;
+    s->pending_t_block = -1;
+
+    /* VIR values and side-effect records share order within one block. */
+    while (v || e) {
+        if (v && (!e || v->order <= e->order)) {
+            sh4_vir_value(s, v);
+            v = v->next;
+        } else {
+            sh4_vir_effect(s, e);
+            e = e->next;
+        }
+        if (c->error)
+            return;
+    }
+
+    switch (block->terminator) {
+    case VIR_TERM_RETURN:
+        if (block->return_value)
+            sh4_vir_load(s, block->return_value);
+        else
+            sc_const(c, 0);
+        sh4_vir_epilogue(s);
+        break;
+    case VIR_TERM_JUMP:
+        sh4_vir_jump(s, block->outgoing);
+        break;
+    case VIR_TERM_BRANCH: {
+        int false_here;
+        if (!block->branch_condition || !block->true_edge ||
+            !block->false_edge) {
+            sc_fail(c, "VIR branch lacks condition or successors");
+            return;
+        }
+        if (s->pending_t_block == block->id) {
+            sc_emit(c, 0x8901); /* BT +1: T=1 skips false BRA+NOP */
+            false_here = sc_bra(c, -1);
+        } else {
+            sh4_vir_load(s, block->branch_condition);
+            false_here = sc_if_false(c);
+        }
+        sh4_vir_jump(s, block->true_edge);
+        sc_patch(c, false_here, c->length);
+        sh4_vir_jump(s, block->false_edge);
+        break;
+    }
+    default:
+        sc_fail(c, "unterminated VIR basic block");
+    }
+}
+
+/* Conservative SSA live-interval allocation using one preserved register.
+ *
+ * The already-allocated R8-R12 frame banks give single-instruction access to
+ * the first 96 SSA values. R13 is profitably used only for SSA values outside
+ * those banks, where each access otherwise needs address arithmetic. A value is
+ * eligible only if all its uses are in its defining basic block, strictly after
+ * its definition, and no earlier R13 live interval overlaps. The VIR use-def
+ * links include memory effects and branch/return uses.
+ *
+ * This is real use/def interval analysis, but *not* a complete multi-register
+ * allocator. In particular, block parameters/phi copies, values crossing edges,
+ * call results and values with cheap banked loads remain stack-bound. R13 is
+ * callee-saved once per function, including recursive calls.
+ */
+static void sh4_vir_allocate_local_values(sh4_vir_state_t *s,
+                                          const vir_function_t *graph)
+{
+    memset(s->fast_value, 0, sizeof(s->fast_value));
+    s->save_r13 = 0;
+    for (const vir_block_t *b = graph->blocks; b; b = b->next) {
+        int live_until = -1;
+        for (const vir_value_t *v = b->head; v; v = v->next) {
+            if (v->id < 16 * (s->bank_count + 1) || v->id >= s->value_count ||
+                v->order <= live_until || v->is_block_param ||
+                v->opcode == VIR_OP_CONST || v->opcode == VIR_OP_LOAD ||
+                v->opcode == VIR_OP_CALL || v->opcode == VIR_OP_PARAM)
+                continue;
+            int last = -1, uses = 0;
+            bool local_only = true;
+            for (const vir_use_t *use = v->uses; use; use = use->next) {
+                if (use->kind == VIR_USE_EDGE || vir_use_block(use) != b ||
+                    vir_use_order(use) <= v->order) {
+                    local_only = false;
+                    break;
+                }
+                if (vir_use_order(use) > last)
+                    last = vir_use_order(use);
+                uses++;
+            }
+            if (local_only && uses >= 2) {
+                s->fast_value[v->id] = 1;
+                live_until = last;
+                s->save_r13 = 1;
+            }
+        }
+    }
+}
+
+/* Each function owns its frame, phi-copies, and local branch fixups, while
+ * sharing the final SH4 word stream with the other direct callees.
+ */
+static int sh4_vir_emit_one(sh4_vir_state_t *s,
+                            const vir_function_t *graph,
+                            const vir_call_signature_t *signature,
+                            const char **error)
+{
+    int highest_root = 0, biggest_phi = 0;
+    int next_local_slot;
+    if (!graph || !signature || signature->param_count < 0 ||
+        signature->param_count > 4 || graph->next_value_id <= 0 ||
+        graph->next_value_id >= SH4_VIR_MAX_VALUES ||
+        (signature->result.type != VIR_TYPE_I32 &&
+         signature->result.type != VIR_TYPE_VOID)) {
+        *error = "unsupported SH4 VIR function signature";
+        return -1;
+    }
+    s->fixup_count = 0;
+    s->save_pr = 0;
+    for (const vir_block_t *b = graph->blocks; b; b = b->next)
+        for (const vir_effect_t *e = b->effects; e; e = e->next)
+            if (e->kind == VIR_EFFECT_CALL)
+                s->save_pr = 1;
+    s->value_count = graph->next_value_id;
+    for (int i = 0; i < SH4_VIR_MAX_VALUES; i++)
+        s->root_slots[i] = -1;
+    next_local_slot = s->value_count;
+    for (int i = 0; i < SH4_VIR_MAX_BLOCKS; i++)
+        s->block_words[i] = -1;
+
+    for (const vir_block_t *b = graph->blocks; b; b = b->next) {
+        if (b->id < 0 || b->id >= SH4_VIR_MAX_BLOCKS) {
+            *error = "too many VIR blocks";
+            return -1;
+        }
+        for (const vir_value_t *v = b->head; v; v = v->next) {
+            if (v->opcode != VIR_OP_STACK_ADDR)
+                continue;
+            if (!v->addr || v->addr->kind != VIR_ADDRESS_STACK ||
+                v->addr->slot >= SH4_VIR_MAX_VALUES) {
+                *error = "SH4 VIR invalid local stack object";
+                return -1;
+            }
+            int slot = (int) v->addr->slot;
+            if (s->root_slots[slot] >= 0)
+                continue;
+
+            /* VIR root size is in bytes. Stack storage must not alias the next
+             * local: a one-word-per-array-root slot is incorrect.
+             */
+            unsigned int bytes = v->addr->size;
+            unsigned int alignment = v->addr->alignment;
+            if (!bytes)
+                bytes = 4;
+            if (alignment < 4)
+                alignment = 4;
+            if (alignment > 16 || alignment & (alignment - 1) ||
+                bytes > SH4_VIR_MAX_FRAME) {
+                *error = "unsupported SH4 local size/alignment";
+                return -1;
+            }
+            int align_slots = (int) alignment / 4;
+            next_local_slot =
+                (next_local_slot + align_slots - 1) & -align_slots;
+            s->root_slots[slot] = next_local_slot;
+            next_local_slot += (int) ((bytes + 3) / 4);
+            if (next_local_slot * 4 > SH4_VIR_MAX_FRAME) {
+                *error = "SH4 local arrays exceed stack frame budget";
+                return -1;
+            }
+            if (slot >= highest_root)
+                highest_root = slot + 1;
+        }
+        if (b->param_count > biggest_phi)
+            biggest_phi = b->param_count;
+    }
+
+    s->stack_root_base = s->value_count;
+    s->root_count = highest_root;
+    s->scratch_base = next_local_slot;
+    s->stack_size = (s->scratch_base + biggest_phi) * 4;
+    s->stack_size = (s->stack_size + 15) & -16;
+    s->bank_count = (s->stack_size - 1) / 64;
+    if (s->bank_count > 5)
+        s->bank_count = 5;
+    if (s->stack_size <= 0 || s->stack_size > SH4_VIR_MAX_FRAME) {
+        *error = "SH4 VIR stack frame too large";
+        return -1;
+    }
+
+
+    sh4_vir_allocate_local_values(s, graph);
+    sh4_vir_prologue(s);
+    int k = 0;
+    for (const vir_value_t *p = graph->blocks->params; p; p = p->param_next) {
+        if (k >= signature->param_count || p->id >= s->value_count) {
+            *error = "SH4 malformed entry function argument";
+            return -1;
+        }
+        sc_emit(&s->code, sh4_mov_rr(4 + k, 0));
+        sh4_vir_store_slot(s, p->id);
+        k++;
+    }
+    if (k != signature->param_count) {
+        *error = "SH4 entry parameter count mismatch";
+        return -1;
+    }
+    for (const vir_block_t *b = graph->blocks; b; b = b->next) {
+        sh4_vir_block(s, b);
+        if (s->code.error)
+            break;
+    }
+
+    for (int i = 0; i < s->fixup_count && !s->code.error; i++) {
+        sh4_vir_fixup_t *fix = &s->fixups[i];
+
+        if (s->block_words[fix->target] < 0) {
+            sc_fail(&s->code, "SH4 VIR branch to nonexistent block");
+            break;
+        }
+        sc_patch(&s->code, fix->site, s->block_words[fix->target]);
+    }
+    if (s->code.error) {
+        *error = s->code.error;
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Enumerate the entire directly-reachable call graph, then emit functions into
+ * the same position-independent .text. No runtime dynamic linker and no
+ * absolute function pointers are necessary for these direct calls.
+ */
+static int sh4_vir_compile(const vir_function_t *graph,
+                           const vir_call_signature_t *signature,
+                           const char *command,
+                           unsigned char *output,
+                           size_t capacity,
+                           size_t *written,
+                           const char **error)
+{
+    sh4_vir_state_t *s = &sh4_vir_state;
+    if (!graph || !signature || signature->param_count != 0 ||
+        signature->result.type != VIR_TYPE_I32) {
+        *error = "SH4 entry requires int main(void)";
+        return -1;
+    }
+    memset(s, 0, sizeof(*s));
+
+    /* The source's decoded literals already live in elf_rodata. Preserve their
+     * exact bytes (including embedded NUL and wide-character units) in the
+     * generated EDL instead of leaving unresolved RO addresses.
+     */
+    if (elf_rodata && elf_rodata->size > 0) {
+        if (elf_rodata->size > SH4_VIR_MAX_GLOBAL_BYTES) {
+            *error = "SH4 read-only literal table exceeds image capacity";
+            return -1;
+        }
+        s->code.rodata = (const unsigned char *) elf_rodata->elements;
+        s->code.rodata_bytes = (unsigned int) elf_rodata->size;
+    }
+    if (GLOBAL_FUNC && GLOBAL_FUNC->stack_size > 0) {
+        if (GLOBAL_FUNC->stack_size > SH4_VIR_MAX_GLOBAL_BYTES) {
+            *error = "SH4 global data exceeds output image capacity";
+            return -1;
+        }
+        s->code.global_bytes =
+            (unsigned int) ((GLOBAL_FUNC->stack_size + 3) & -4);
+    }
+    if (s->code.global_bytes + sc_align4(s->code.rodata_bytes) >
+        SH4_VIR_MAX_GLOBAL_BYTES) {
+        *error = "SH4 combined global/constant table exceeds image capacity";
+        return -1;
+    }
+    s->functions[0].name = "main";
+    s->functions[0].graph = graph;
+    s->functions[0].signature = signature;
+    s->function_count = 1;
+    int init_call = -1, init_jump = -1;
+    const vir_function_t *init_graph =
+        GLOBAL_FUNC ? vir_frontend_function(GLOBAL_FUNC) : NULL;
+    bool needs_init = false;
+    for (const vir_block_t *b = init_graph ? init_graph->blocks : NULL; b;
+         b = b->next)
+        if (b->effects)
+            needs_init = true;
+    if (needs_init) {
+        const vir_call_signature_t *init_signature =
+            vir_frontend_signature(GLOBAL_FUNC);
+        if (!init_signature) {
+            *error = "SH4 global initializer signature missing";
+            return -1;
+        }
+        s->functions[s->function_count].name = ".sh4cc.global.init";
+        s->functions[s->function_count].graph = init_graph;
+        s->functions[s->function_count].signature = init_signature;
+        s->function_count++;
+
+        /* Entry must initialize .data before entering main, without overwriting
+         * Toybox's external return PR. Every function has its own PR-preserving
+         * prologue if it makes nested calls.
+         */
+        sc_emit(&s->code, 0x4f22);             /* sts.l pr,@-r15 */
+        init_call = sc_emit(&s->code, 0xb000); /* bsr init */
+        sc_emit(&s->code, sh4_nop());          /* delay slot */
+        sc_emit(&s->code, 0x4f26);             /* lds.l @r15+,pr */
+        init_jump = sc_bra(&s->code, -1);      /* bra main, delay NOP */
+    }
+    for (int i = 0; i < s->function_count; i++) {
+        for (const vir_block_t *b = s->functions[i].graph->blocks; b;
+             b = b->next) {
+            for (const vir_effect_t *e = b->effects; e; e = e->next) {
+                if (e->kind != VIR_EFFECT_CALL)
+                    continue;
+                if (!e->callee || e->callee_value) {
+                    *error = "indirect SH4 calls not supported";
+                    return -1;
+                }
+                int k;
+                for (k = 0; k < s->function_count; k++)
+                    if (!strcmp(s->functions[k].name, e->callee))
+                        break;
+                if (k < s->function_count)
+                    continue;
+                if (s->function_count >= SH4_VIR_MAX_FUNCS) {
+                    *error = "too many SH4 functions";
+                    return -1;
+                }
+                func_t *func = find_func((char *) e->callee);
+                if (!func || !func->bbs) {
+                    *error = "SH4 external function has no definition";
+                    return -1;
+                }
+                sh4_vir_function_t *callee = &s->functions[s->function_count++];
+                callee->name = e->callee;
+                callee->graph = vir_frontend_function(func);
+                callee->signature = vir_frontend_signature(func);
+                if (!callee->graph || !callee->signature) {
+                    *error = "missing called SH4 function VIR";
+                    return -1;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < s->function_count; i++) {
+        s->functions[i].code_word = s->code.length;
+        if (sh4_vir_emit_one(s, s->functions[i].graph,
+                             s->functions[i].signature, error))
+            return -1;
+    }
+    if (needs_init) {
+        int init_dest = s->functions[1].code_word;
+        int delta = init_dest - init_call - 2;
+        if (delta < -2048 || delta > 2047) {
+            *error = "SH4 global initializer branch exceeds BSR reach";
+            return -1;
+        }
+        s->code.words[init_call] = (uint16_t) (0xb000 | (delta & 4095));
+        sc_patch(&s->code, init_jump, s->functions[0].code_word);
+    }
+    for (int i = 0; i < s->call_count; i++) {
+        int dest = -1;
+        for (int j = 0; j < s->function_count; j++)
+            if (!strcmp(s->functions[j].name, s->callfix[i].callee)) {
+                dest = s->functions[j].code_word;
+                break;
+            }
+        int delta = dest - s->callfix[i].site - 2;
+        if (dest < 0 || delta < -2048 || delta > 2047) {
+            *error = "SH4 BSR target outside 4KB branch range";
+            return -1;
+        }
+        s->code.words[s->callfix[i].site] =
+            (uint16_t) (0xb000 | (delta & 4095));
+    }
+
+    /* The zero-initialized global region immediately follows the aligned code
+     * stream. Resolve each MOVA-relative delta after all callees have been
+     * emitted, preserving independent EDL runtime rebasing.
+     */
+    for (int i = 0; i < s->global_count; i++) {
+        int site = s->globalfix[i].site;
+        int target = (int) sc_align4((size_t) s->code.length * 2) +
+                     s->globalfix[i].byte_offset;
+        int base = ((site * 2 + 4) & -4);
+        uint32_t delta = (uint32_t) (target - base);
+        if (site < 0 || site + 12 > s->code.length) {
+            *error = "SH4 global PC materialization fixup out of range";
+            return -1;
+        }
+        for (int j = 0; j < 4; j++)
+            s->code.words[site + 4 + j * 2] =
+                (uint16_t) (0xcb00u | ((delta >> (24 - 8 * j)) & 255u));
+    }
+    if (s->code.error) {
+        *error = s->code.error;
+        return -1;
+    }
+    return sc_build_elf(&s->code, command, output, capacity, written, error);
+}
