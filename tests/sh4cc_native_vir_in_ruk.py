@@ -693,6 +693,45 @@ int main(void)
     return 100*a + 10*b + c;
 }
 """, 323),
+    "native_alu_operands": ("""int combine(int a, int b, int c)
+{
+    int sum = a + b;
+    int difference = a - b;
+    int product = sum * c;
+    int bits = (a & b) | (a ^ c);
+    return product + difference + bits;
+}
+int main(void)
+{
+    volatile int a = 37, b = 12, c = 5;
+    return combine(a,b,c);
+}
+""", 306),
+    "native_shift_operands": ("""int probe(int a, unsigned int b, int count)
+{
+    return (a >> count) + (int)(b >> count) +
+           (int)(b << count) + (a >> 1) +
+           (int)(b >> 2) + (int)(b << 8) + (int)(b >> 16);
+}
+int main(void)
+{
+    volatile int a = -96, c = 3;
+    volatile unsigned int b = 24;
+    return probe(a,b,c);
+}
+""", 6285),
+    "native_extend_operands": ("""int probe(signed char a, unsigned char b,
+          short c, unsigned short d)
+{
+    return a + b + c + d;
+}
+int main(void)
+{
+    volatile int a = -129, b = 257, c = -32769, d = 65537;
+    return probe((signed char)a, (unsigned char)b,
+                 (short)c, (unsigned short)d);
+}
+""", 32896),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
