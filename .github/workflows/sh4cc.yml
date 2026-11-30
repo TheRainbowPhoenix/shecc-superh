@@ -381,6 +381,7 @@ jobs:
             --ruk dependencies/ruk \
             --compiler artifacts/edl/sh4cc.edl \
             --levels 0,1,2 \
+            --code-reference tests/sh4cc_advanced/legacy_o2_sha256.json \
             --report artifacts/advanced-report/results.json
       - uses: actions/upload-artifact@v4
         if: always()
