@@ -146,6 +146,36 @@
       "expected": 323,
       "tier": "advanced",
       "require_vir": true
+    },
+    {
+      "name": "native_alu_operands",
+      "expected": 306,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "native_shift_operands",
+      "expected": 6285,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "native_extend_operands",
+      "expected": 32896,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "layout_loop_paths",
+      "expected": 47,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "layout_pool_fallthrough",
+      "expected": 111,
+      "tier": "advanced",
+      "require_vir": true
     }
   ]
 }
