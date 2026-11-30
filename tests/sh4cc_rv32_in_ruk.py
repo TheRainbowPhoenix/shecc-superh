@@ -96,7 +96,7 @@ def main():
                 commands = (("-O0", src.name, guest_file.name)
                             if mode == "O0" else (src.name, guest_file.name))
                 services = Writable(machine, directory, compiler,
-                                    script="shecc-rv", args=commands,
+                                    script="sh4cc-vir", args=commands,
                                     output=output)
                 symbols = run_edl(machine, compiler, services)
                 rc, steps, _ = run(
@@ -130,7 +130,7 @@ def main():
                     relocated = Shifted()
                     relocated_output = io.StringIO()
                     alt = Writable(relocated, directory, compiler,
-                                   script="shecc-rv",
+                                   script="sh4cc-vir",
                                    args=("--memory-stats", src.name, moved_file.name),
                                    output=relocated_output)
                     alt_symbols = run_edl(relocated, compiler, alt)
@@ -170,7 +170,7 @@ def main():
         small = TinyStack()
         log = io.StringIO()
         tiny_service = Writable(small, root, compiler,
-                                script="shecc-rv",
+                                script="sh4cc-vir",
                                 args=(path.name, output_path.name),
                                 output=log)
         syms = run_edl(small, compiler, tiny_service)
