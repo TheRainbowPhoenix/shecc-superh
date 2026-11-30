@@ -16,11 +16,25 @@
 #define SH4_VIR_MAX_BLOCKS 128
 #define SH4_VIR_MAX_FIXUPS 512
 #define SH4_VIR_MAX_FRAME 4096
+#define SH4_VIR_MAX_FUNCS 8
+#define SH4_VIR_MAX_CALLS 64
 
 typedef struct {
     int site;
     int target;
 } sh4_vir_fixup_t;
+
+typedef struct {
+    const char *name;
+    const vir_function_t *graph;
+    const vir_call_signature_t *signature;
+    int code_word;
+} sh4_vir_function_t;
+
+typedef struct {
+    int site;
+    const char *callee;
+} sh4_vir_callfix_t;
 
 typedef struct {
     sh4cc_compiler code;
@@ -34,6 +48,11 @@ typedef struct {
     int block_words[SH4_VIR_MAX_BLOCKS];
     sh4_vir_fixup_t fixups[SH4_VIR_MAX_FIXUPS];
     int fixup_count;
+    int save_pr;
+    sh4_vir_function_t functions[SH4_VIR_MAX_FUNCS];
+    int function_count;
+    sh4_vir_callfix_t callfix[SH4_VIR_MAX_CALLS];
+    int call_count;
 } sh4_vir_state_t;
 
 static sh4_vir_state_t sh4_vir_state;
@@ -139,6 +158,8 @@ static void sh4_vir_prologue(sh4_vir_state_t *s)
     int size = s->stack_size;
 
     sc_emit(c, 0x2fe6); /* mov.l r14,@-r15 */
+    if (s->save_pr)
+        sc_emit(c, 0x4f22); /* sts.l pr,@-r15 */
     for (int reg = 8; reg < 8 + s->bank_count; reg++)
         sc_emit(c, (uint16_t) (0x2f06u | (reg << 4))); /* save bank */
     while (size > 0) {
@@ -180,7 +201,9 @@ static void sh4_vir_epilogue(sh4_vir_state_t *s)
     }
     for (int reg = 7 + s->bank_count; reg >= 8; reg--)
         sc_emit(c, (uint16_t) (0x60f6u | (reg << 8))); /* restore bank */
-    sc_emit(c, 0x6ef6);                                /* mov.l @r15+,r14 */
+    if (s->save_pr)
+        sc_emit(c, 0x4f26); /* lds.l @r15+,pr */
+    sc_emit(c, 0x6ef6); /* mov.l @r15+,r14 */
     sc_emit(c, sh4_rts());
     sc_emit(c, sh4_nop());
 }
@@ -366,7 +389,7 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
     }
 
     if (v->is_block_param || v->opcode == VIR_OP_PARAM ||
-        v->opcode == VIR_OP_LOAD)
+        v->opcode == VIR_OP_LOAD || v->opcode == VIR_OP_CALL)
         return;
     if (sh4_vir_inline_constant(v))
         return;
@@ -556,8 +579,31 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
             sc_fail(c, "unsupported SH4 typed store");
             return;
         }
+    } else if (effect->kind == VIR_EFFECT_CALL) {
+        if (!effect->callee || effect->callee_value ||
+            effect->arg_count < 0 || effect->arg_count > 4 ||
+            s->call_count >= SH4_VIR_MAX_CALLS ||
+            (effect->signature && effect->signature->is_variadic)) {
+            sc_fail(c, "SH4 needs direct calls with <=4 scalar arguments");
+            return;
+        }
+        for (int i = 0; i < effect->arg_count; i++) {
+            if (!effect->args[i] ||
+                !sh4_vir_supported_type(effect->args[i]->type)) {
+                sc_fail(c, "unsupported SH4 argument type");
+                return;
+            }
+            sh4_vir_load(s, effect->args[i]);
+            sc_emit(c, sh4_mov_rr(0, 4 + i));
+        }
+        int site = sc_emit(c, 0xb000); /* bsr callee */
+        sc_emit(c, sh4_nop()); /* delay slot */
+        s->callfix[s->call_count].site = site;
+        s->callfix[s->call_count++].callee = effect->callee;
+        if (effect->result)
+            sh4_vir_store_slot(s, effect->result->id);
     } else {
-        sc_fail(c, "VIR calls or volatile effects not yet supported on SH4");
+        sc_fail(c, "unsupported VIR memory effect or indirect SH4 call");
     }
 }
 
