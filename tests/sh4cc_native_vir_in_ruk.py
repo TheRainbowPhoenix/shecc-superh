@@ -118,7 +118,31 @@ int main(void) { volatile int n = 5; return fact(n); }
     return fib(n - 1) + fib(n - 2);
 }
 int main(void) { volatile int n = 7; return fib(n); }
-""", 13),
+""", 13),    "zero_global": ("""int total;
+int main(void) {
+    volatile int n = 7;
+    total = n * 3;
+    return total;
+}
+""", 21),
+    "multiple_globals": ("""int a;
+int b;
+int main(void) {
+    volatile int x = 7;
+    a = x;
+    b = x - 3;
+    return a * 10 + b;
+}
+""", 74),
+    "global_array_pointer": ("""int nums[5];
+int main(void) {
+    volatile int idx = 2;
+    for (int i = 0; i < 5; i = i + 1)
+        nums[i] = i * 5 + 1;
+    int *p = nums;
+    return p[idx] + nums[4];
+}
+""", 32),
 }
 
 
