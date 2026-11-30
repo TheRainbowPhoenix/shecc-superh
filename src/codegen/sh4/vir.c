@@ -904,6 +904,34 @@ static int sh4_vir_compile(const vir_function_t *graph,
     s->functions[0].graph = graph;
     s->functions[0].signature = signature;
     s->function_count = 1;
+    int init_call = -1, init_jump = -1;
+    const vir_function_t *init_graph =
+        GLOBAL_FUNC ? vir_frontend_function(GLOBAL_FUNC) : NULL;
+    bool needs_init = false;
+    for (const vir_block_t *b = init_graph ? init_graph->blocks : NULL; b;
+         b = b->next)
+        if (b->effects)
+            needs_init = true;
+    if (needs_init) {
+        const vir_call_signature_t *init_signature =
+            vir_frontend_signature(GLOBAL_FUNC);
+        if (!init_signature) {
+            *error = "SH4 global initializer signature missing";
+            return -1;
+        }
+        s->functions[s->function_count].name = ".sh4cc.global.init";
+        s->functions[s->function_count].graph = init_graph;
+        s->functions[s->function_count].signature = init_signature;
+        s->function_count++;
+        /* Entry must initialize .data before entering main, without
+         * overwriting Toybox's external return PR. Every function has
+         * its own PR-preserving prologue if it makes nested calls. */
+        sc_emit(&s->code, 0x4f22); /* sts.l pr,@-r15 */
+        init_call = sc_emit(&s->code, 0xb000); /* bsr init */
+        sc_emit(&s->code, sh4_nop()); /* delay slot */
+        sc_emit(&s->code, 0x4f26); /* lds.l @r15+,pr */
+        init_jump = sc_bra(&s->code, -1); /* bra main, delay NOP */
+    }
     for (int i = 0; i < s->function_count; i++) {
         for (const vir_block_t *b = s->functions[i].graph->blocks; b;
              b = b->next) {
@@ -946,6 +974,17 @@ static int sh4_vir_compile(const vir_function_t *graph,
         if (sh4_vir_emit_one(s, s->functions[i].graph,
                              s->functions[i].signature, error))
             return -1;
+    }
+    if (needs_init) {
+        int init_dest = s->functions[1].code_word;
+        int delta = init_dest - init_call - 2;
+        if (delta < -2048 || delta > 2047) {
+            *error = "SH4 global initializer branch exceeds BSR reach";
+            return -1;
+        }
+        s->code.words[init_call] =
+            (uint16_t) (0xb000 | (delta & 4095));
+        sc_patch(&s->code, init_jump, s->functions[0].code_word);
     }
     for (int i = 0; i < s->call_count; i++) {
         int dest = -1;
