@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Run full *original shecc* SSA/VIR SH4 backend INSIDE SH4 EDL on RuK.
+
+The compiler EDL itself is executed on the SuperH CPU. Each output EDL is
+byte-for-byte compared with the hosted shecc --sh4-out reference, then the
+resulting SH4 application is executed in a fresh RuK instance. A correct
+header alone does not constitute a pass.
+"""
+import argparse
+import hashlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+CASES = {
+    "arithmetic": ("int main(void){int a=7;int b=5;return a+b;}\n", 12),
+    "branch_loop": ("""int main(void)
+{
+    int sum = 0;
+    for (int i = 0; i < 8; i = i + 1) {
+        if ((i & 1) == 0)
+            sum = sum + i * 3;
+        else
+            sum = sum + 1;
+    }
+    return sum;
+}
+""", 40),
+    "negative_div": ("""int main(void)
+{
+    volatile int x = -131;
+    int q = x / 7;
+    int r = x % 7;
+    return -(q + r);
+}
+""", 23),
+    "nested_loops": ("""int main(void)
+{
+    volatile int outer = 4;
+    volatile int inner = 3;
+    int sum = 0;
+    for (int i = 0; i < outer; i = i + 1)
+        for (int j = 0; j < inner; j = j + 1)
+            sum = sum + (i + 1) * (j + 2);
+    return sum;
+}
+""", 90),
+}
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--ruk", type=Path, required=True)
+    cli.add_argument("--compiler-edl", type=Path, required=True)
+    cli.add_argument("--host-sh4", type=Path, required=True)
+    cli.add_argument("--report", type=Path, required=True)
+    args = cli.parse_args()
+
+    sys.path.insert(0, str(args.ruk.resolve()))
+    from ruk.exword import EXWord
+    from ruk.jcore.edl import EDLImage, run_edl
+    from ruk.jcore.edl_hle import EDLServices
+    from run_edl import run
+
+    class Writable(EDLServices):
+        def invoke(self, name):
+            if name != "file_write":
+                return super().invoke(name)
+            addr, offset, buf, size, flags = (
+                self.arg(0), self.arg(1), self.arg(2),
+                self.arg(3), self.arg(4))
+            if size > 65536 or flags & ~3:
+                return -1
+            try:
+                path = self.native_path(self.cstring(addr))
+                if not path.parent.is_dir():
+                    return -1
+                if not path.exists() and not (flags & 1):
+                    return -1
+                mode = ("wb" if flags & 2 else
+                        "r+b" if path.exists() else "wb")
+                with path.open(mode) as writer:
+                    writer.seek(offset)
+                    writer.write(self.read(buf, size))
+                return size
+            except (OSError, ValueError):
+                return -1
+
+    compiler = args.compiler_edl.resolve(strict=True)
+    host = args.host_sh4.resolve(strict=True)
+    EDLImage(compiler.read_bytes())
+
+    records = []
+    with tempfile.TemporaryDirectory(prefix="shecc-sh4-via-ruK-") as tmp:
+        directory = Path(tmp)
+        (directory / "host").mkdir()
+        for name, (source, expected_rc) in CASES.items():
+            src = directory / (name + ".c")
+            src.write_text(source)
+            for mode in ("O0", "O2"):
+                basename = name + "-" + mode.lower() + ".edl"
+                image = directory / basename
+                host_image = directory / "host" / basename
+                cmd = [str(host), "--sh4-out", "--no-libc"]
+                if mode == "O0":
+                    cmd.append("--no-opt")
+                cmd += ["-o", str(host_image), str(src)]
+                subprocess.run(cmd, check=True, capture_output=True)
+                commands = (("--sh4-out", "-O0", src.name, basename)
+                            if mode == "O0" else
+                            ("--sh4-out", src.name, basename))
+                cpu = EXWord()
+                log = io.StringIO()
+                services = Writable(cpu, directory, compiler,
+                                    script="shecc-rv",
+                                    args=commands, output=log)
+                symbols = run_edl(cpu, compiler, services)
+                compile_rc, compile_steps, _ = run(
+                    cpu, services, symbols, max_steps=3200000)
+                if compile_rc != 0 or not image.exists():
+                    raise AssertionError(
+                        f"{name}/{mode}: shecc resident failed "
+                        f"{compile_rc}: {log.getvalue()!r}")
+                actual = image.read_bytes()
+                oracle = host_image.read_bytes()
+                if actual != oracle:
+                    raise AssertionError(
+                        f"{name}/{mode}: SuperH EDL differs from host "
+                        f"shecc VIR output: {len(actual)} != {len(oracle)}")
+                EDLImage(actual)
+                runner = EXWord()
+                run_services = EDLServices(
+                    runner, directory, image, output=io.StringIO())
+                run_symbols = run_edl(runner, image, run_services)
+                result, steps, _ = run(
+                    runner, run_services, run_symbols, max_steps=300000)
+                if result != expected_rc:
+                    raise AssertionError(
+                        f"{name}/{mode}: SH4 result {result}, "
+                        f"expected {expected_rc}, steps {steps}")
+                record = {
+                    "case": name, "optimization": mode, "status": "PASS",
+                    "compile_steps": compile_steps,
+                    "run_steps": steps,
+                    "program_return": result,
+                    "image_bytes": len(actual),
+                    "sha256": hashlib.sha256(actual).hexdigest(),
+                    "equal_to_host": True,
+                }
+                records.append(record)
+                print(json.dumps(record), flush=True)
+    for name in ("branch_loop", "nested_loops", "arithmetic"):
+        low = next(r["run_steps"] for r in records
+                   if r["case"] == name and r["optimization"] == "O0")
+        high = next(r["run_steps"] for r in records
+                    if r["case"] == name and r["optimization"] == "O2")
+        if high >= low:
+            raise AssertionError(
+                f"shecc SSA O2 did not improve {name}: {low} -> {high}")
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(json.dumps(records, indent=2) + "\n")
+    assert len(records) == len(CASES)*2
+    print(f"PASS {len(records)} fully resident shecc VIR-to-SH4 codegen, "
+          "ELF parity and execution tests", flush=True)
+
+
+if __name__ == "__main__":
+    main()
