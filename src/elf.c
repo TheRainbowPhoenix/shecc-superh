@@ -87,7 +87,17 @@ void elf_write_blk(strbuf_t *elf_array, const void *blk, int sz)
 #if ELF_IS_64 == 0
 static void elf_write_section_header(const elf32_shdr_t *shdr)
 {
-    elf_write_blk(elf_section_header, shdr, sizeof(*shdr));
+    /* Serialize in target endianness, never the compiling CPU byte order. */
+    elf_write_int(elf_section_header, shdr->sh_name);
+    elf_write_int(elf_section_header, shdr->sh_type);
+    elf_write_int(elf_section_header, shdr->sh_flags);
+    elf_write_int(elf_section_header, shdr->sh_addr);
+    elf_write_int(elf_section_header, shdr->sh_offset);
+    elf_write_int(elf_section_header, shdr->sh_size);
+    elf_write_int(elf_section_header, shdr->sh_link);
+    elf_write_int(elf_section_header, shdr->sh_info);
+    elf_write_int(elf_section_header, shdr->sh_addralign);
+    elf_write_int(elf_section_header, shdr->sh_entsize);
 }
 #endif
 
@@ -394,9 +404,15 @@ static void elf_write_program_header(int type,
     elf_write_quad(elf_program_header, memory_size);
     elf_write_quad(elf_program_header, alignment);
 #else
-    elf32_phdr_t phdr = {type,      offset,      address, address,
-                         file_size, memory_size, flags,   alignment};
-    elf_write_blk(elf_program_header, &phdr, sizeof(phdr));
+    /* A big-endian resident shecc can emit little-endian RISC-V ELF32. */
+    elf_write_int(elf_program_header, type);
+    elf_write_int(elf_program_header, offset);
+    elf_write_int(elf_program_header, address);
+    elf_write_int(elf_program_header, address);
+    elf_write_int(elf_program_header, file_size);
+    elf_write_int(elf_program_header, memory_size);
+    elf_write_int(elf_program_header, flags);
+    elf_write_int(elf_program_header, alignment);
 #endif
 }
 
