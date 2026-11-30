@@ -173,6 +173,49 @@ def main():
                 }
                 records.append(record)
                 print(json.dumps(record), flush=True)
+        # Until complex arrays are supported at O2, an unsupported VIR
+        # operation must return a visible nonzero status rather than spin in
+        # newlib abort/_exit. If later implemented, the output must execute.
+        indexed_source = directory / "indexed.c"
+        indexed_source.write_text(
+            "int main(void){volatile int i=1;int a[4];"
+            "a[0]=3;a[1]=5;a[2]=7;a[3]=11;"
+            "return a[i]+a[3];}\n")
+        indexed_target = directory / "indexed-o2.edl"
+        machine = EXWord()
+        log = io.StringIO()
+        service = Writable(
+            machine, directory, compiler, script="shecc-rv",
+            args=("--sh4-out", indexed_source.name, indexed_target.name),
+            output=log)
+        syms = run_edl(machine, compiler, service)
+        status, steps, _ = run(
+            machine, service, syms, max_steps=1200000)
+        if status == 0:
+            if not indexed_target.exists():
+                raise AssertionError("Array accepted but no ELF output")
+            engine = EXWord()
+            runner_service = EDLServices(
+                engine, directory, indexed_target, output=io.StringIO())
+            syms = run_edl(engine, indexed_target, runner_service)
+            value, _, _ = run(engine, runner_service, syms, 300000)
+            if value != 16:
+                raise AssertionError(
+                    "Array indexing generated an incorrect SH4 result")
+            print("PASS optional array index target result=16")
+        elif status == 134:
+            if ("VIR operation not implemented for SH4"
+                    not in log.getvalue()):
+                raise AssertionError(
+                    "Array rejected without a clear unsupported VIR diagnostic")
+            if indexed_target.exists():
+                raise AssertionError("Compiler emitted an incomplete EDL")
+            print("PASS unsupported array O2 returns error, not a RuK hang")
+        else:
+            raise AssertionError(
+                f"Unexpected resident SH4 compiler failure {status} "
+                f"with diagnostic {log.getvalue()!r}")
+
     for name in ("branch_loop", "nested_loops", "arithmetic",
                  "unsigned_pow2", "shift_compare"):
         low = next(r["run_steps"] for r in records
