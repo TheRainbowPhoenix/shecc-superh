@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Run full shecc SSA/VIR + RV32 backend *as a SH4 Toybox EDL in RuK*.
+
+Check complete generated RISC-V ELF bytes against the native x64 host
+compiler, not just machine code or ELF magic. The SH4 native image is linked
+to a fixed RuK arena: this remains an emulator development proof, not a
+relocatable EX-word application.
+"""
+import argparse
+import hashlib
+import io
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CASES = {
+    "constant": "int main(void) { int x=7; return x+5; }\n",
+    "loop": ("int main(void) { volatile int limit=9; int sum=0;"
+             " for(int i=0;i<limit;i=i+1) sum=sum+i*3;"
+             " return sum; }\n"),
+}
+MODES = ("O0", "O2")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ruk", type=Path, required=True)
+    parser.add_argument("--edl", type=Path, required=True)
+    parser.add_argument("--host", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+
+    sys.path.insert(0, str(args.ruk.resolve()))
+    from ruk.exword import EXWord
+    from ruk.jcore.edl import EDLImage, run_edl
+    from ruk.jcore.edl_hle import EDLServices
+    from run_edl import run
+
+    class Writable(EDLServices):
+        """Only the missing Toybox file_write HLE service, sandboxed."""
+        def invoke(self, name):
+            if name != "file_write":
+                return super().invoke(name)
+            addr, offset, buf, length, flags = (
+                self.arg(0), self.arg(1), self.arg(2),
+                self.arg(3), self.arg(4))
+            if length > 65536 or flags & ~3:
+                return -1
+            try:
+                path = self.native_path(self.cstring(addr))
+                if not path.parent.is_dir():
+                    return -1
+                if not path.exists() and not flags & 1:
+                    return -1
+                mode = ("wb" if flags & 2 else
+                        "r+b" if path.exists() else "wb")
+                with path.open(mode) as writer:
+                    writer.seek(offset)
+                    writer.write(self.read(buf, length))
+                return length
+            except (OSError, ValueError):
+                return -1
+
+    compiler = args.edl.resolve(strict=True)
+    host = args.host.resolve(strict=True)
+    EDLImage(compiler.read_bytes())
+    results = []
+    with tempfile.TemporaryDirectory(prefix="shecc-on-sh4-rv32-") as tmp:
+        directory = Path(tmp)
+        for name, source in CASES.items():
+            src = directory / (name + ".c")
+            src.write_text(source)
+            for mode in MODES:
+                guest_file = directory / (name + "-" + mode + "-rv32.elf")
+                host_file = directory / (name + "-" + mode + "-host.elf")
+                command = [str(host), "--no-libc"]
+                if mode == "O0":
+                    command.append("--no-opt")
+                command += ["-o", str(host_file), str(src)]
+                subprocess.run(command, check=True, capture_output=True)
+                machine = EXWord()
+                output = io.StringIO()
+                commands = (("-O0", src.name, guest_file.name)
+                            if mode == "O0" else (src.name, guest_file.name))
+                services = Writable(machine, directory, compiler,
+                                    script="shecc-rv", args=commands,
+                                    output=output)
+                symbols = run_edl(machine, compiler, services)
+                rc, steps, _ = run(
+                    machine, services, symbols, max_steps=3200000)
+                if rc != 0 or not guest_file.is_file():
+                    raise AssertionError(
+                        f"{name}/{mode}: native SH4 shecc failed: "
+                        f"rc={rc}, log={output.getvalue()!r}")
+                actual = guest_file.read_bytes()
+                expected = host_file.read_bytes()
+                if actual != expected:
+                    raise AssertionError(
+                        f"{name}/{mode}: native SH4 compiled RV32 ELF "
+                        f"differs from x64-host compiled ELF: "
+                        f"got {len(actual)}, expected {len(expected)} bytes")
+                if (actual[:7] != b"\x7fELF\x01\x01\x01" or
+                        struct.unpack_from("<H", actual, 18)[0] != 243):
+                    raise AssertionError("Not a valid RV32 little-endian ELF")
+                record = {
+                    "case": name, "optimizer": mode, "status": "PASS",
+                    "sh4_compile_steps": steps, "elf_bytes": len(actual),
+                    "sha256": hashlib.sha256(actual).hexdigest(),
+                    "equal_to_host": True,
+                }
+                results.append(record)
+                print(json.dumps(record), flush=True)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(results, indent=2) + "\n")
+    if len(results) != len(CASES)*len(MODES):
+        raise AssertionError("Missing mode or case")
+    print("PASS full original shecc VIR+RV32 pipeline on native SH4 RuK",
+          len(results), "byte-identical ELF output checks", flush=True)
+
+
+if __name__ == "__main__":
+    main()
