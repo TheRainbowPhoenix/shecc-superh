@@ -31,10 +31,14 @@ static struct {
     int used;
 } fd[MAX_OPEN];
 
-/* Fixed-capacity, reclaiming malloc. All state lives inside the compiled ELF.
- * Intended only for RuK's pinned 0xF0000-byte program arena.
+/* Fixed-capacity, reclaiming malloc. The compatibility build keeps
+ * the original heap; explicitly larger RuK profiles may reserve more.
+ * The runtime guard still verifies the actual linked image/stack bounds.
  */
-#define HEAP_CAPACITY 380000u
+#ifndef SH4CC_EDL_HEAP_CAPACITY
+#define SH4CC_EDL_HEAP_CAPACITY 380000u
+#endif
+#define HEAP_CAPACITY SH4CC_EDL_HEAP_CAPACITY
 #define HEAP_MAGIC 0x53484c42u
 #define STACK_MIN_BYTES 8192u
 #define ARENA_MIN_FREE_BYTES 32768u
