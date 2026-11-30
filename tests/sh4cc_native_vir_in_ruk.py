@@ -732,6 +732,34 @@ int main(void)
                  (short)c, (unsigned short)d);
 }
 """, 32896),
+    "layout_loop_paths": ("""int main(void)
+{
+    volatile int n = 9;
+    int total = 0;
+    for (int i = 0; i < n; i++) {
+        if (i == 7) break;
+        if (i == 2) continue;
+        if (i & 1) total += 3*i;
+        else total += 2*i;
+    }
+    return total;
+}
+""", 47),
+    "layout_pool_fallthrough": ("""int main(void)
+{
+    volatile unsigned int seed = 0x12345678u;
+    volatile int n = 6;
+    unsigned int x = seed;
+    for (int i = 0; i < n; i++) {
+        if (i & 1)
+            x ^= 0x81234567u;
+        else
+            x ^= 0x10203040u;
+        x += 0x01020304u;
+    }
+    return x & 255u;
+}
+""", 111),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
@@ -872,7 +900,8 @@ def main():
                         "const_byte_table", "const_struct_table",
                         "global_string_pointer", "literal_pool_reuse",
                         "literal_pool_span", "literal_pool_cross_blocks",
-                        "switch_dense_table", "switch_table_phi"):
+                        "switch_dense_table", "switch_table_phi",
+                        "layout_pool_fallthrough"):
                     relocated_program = Shifted()
                     rel_services = EDLServices(
                         relocated_program, directory, image,
