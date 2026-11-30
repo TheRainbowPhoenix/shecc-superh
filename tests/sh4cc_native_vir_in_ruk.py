@@ -260,6 +260,24 @@ def main():
                     raise AssertionError(
                         f"{name}/{mode}: SH4 result {result}, "
                         f"expected {expected_rc}, steps {steps}")
+                if mode == "O2" and name in (
+                        "initialized_global_pointer", "global_array_pointer",
+                        "factorial_recursion"):
+                    relocated_program = Shifted()
+                    rel_services = EDLServices(
+                        relocated_program, directory, image,
+                        output=io.StringIO())
+                    rel_symbols = run_edl(
+                        relocated_program, image, rel_services)
+                    relocated_result, _, _ = run(
+                        relocated_program, rel_services, rel_symbols,
+                        max_steps=300000)
+                    if relocated_result != expected_rc:
+                        raise AssertionError(
+                            f"{name}/O2 generated SH4 EDL does not relocate "
+                            f"correctly: {relocated_result} != {expected_rc}")
+                    print(f"PASS {name}/O2 generated EDL also executes "
+                          "at secondary RuK arena", flush=True)
                 record = {
                     "case": name, "optimization": mode, "status": "PASS",
                     "compile_steps": compile_steps,
