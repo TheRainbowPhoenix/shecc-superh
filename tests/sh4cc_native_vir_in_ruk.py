@@ -949,14 +949,17 @@ def main():
         else:
             raise AssertionError("Extended EDL accepted by compatibility arena")
 
+    selected = {
+        name: case for name, case in CASES.items()
+        if not args.smoke or name in (
+            "arithmetic", "countdown_dt", "ssa_live_range_stress")
+    }
+    assert selected and "arithmetic" in selected
     records = []
     with tempfile.TemporaryDirectory(prefix="shecc-sh4-via-ruK-") as tmp:
         directory = Path(tmp)
         (directory / "host").mkdir()
-        for name, (source, expected_rc) in CASES.items():
-            if args.smoke and name not in (
-                    "arithmetic", "countdown_dt", "ssa_live_range_stress"):
-                continue
+        for name, (source, expected_rc) in selected.items():
             src = directory / (name + ".c")
             src.write_text(source)
             for mode in ("O0", "O2"):
@@ -1154,6 +1157,8 @@ def main():
 
     for name in ("branch_loop", "nested_loops", "arithmetic",
                  "unsigned_pow2", "shift_compare"):
+        if name not in selected:
+            continue
         low = next(r["run_steps"] for r in records
                    if r["case"] == name and r["optimization"] == "O0")
         high = next(r["run_steps"] for r in records
@@ -1163,7 +1168,13 @@ def main():
                 f"shecc SSA O2 did not improve {name}: {low} -> {high}")
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(records, indent=2) + "\n")
-    assert len(records) == len(CASES)*2 + 1
+    # Every selected case must run in both modes, plus the relocated
+    # compiler check. The compatibility profile still selects all cases.
+    assert len(records) == len(selected)*2 + 1
+    assert {(r["case"], r["optimization"]) for r in records
+            if r["status"] == "PASS"} == {
+                (name, mode) for name in selected for mode in ("O0", "O2")
+            }
     print(f"PASS {len(records)} fully resident shecc VIR-to-SH4 codegen, "
           "ELF parity and execution tests", flush=True)
 
