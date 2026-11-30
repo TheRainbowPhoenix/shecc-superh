@@ -65,6 +65,16 @@
       "name": "divmod_intmin",
       "expected": 168,
       "tier": "advanced"
+    },
+    {
+      "name": "unsigned_pow2",
+      "expected": 81,
+      "tier": "advanced"
+    },
+    {
+      "name": "shift_compare",
+      "expected": 45,
+      "tier": "advanced"
     }
   ]
 }
