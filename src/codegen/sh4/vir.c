@@ -212,9 +212,13 @@ static void sh4_vir_epilogue(sh4_vir_state_t *s)
         sc_emit(c, (uint16_t) (0x60f6u | (reg << 8))); /* restore bank */
     if (s->save_pr)
         sc_emit(c, 0x4f26); /* lds.l @r15+,pr */
-    sc_emit(c, 0x6ef6);     /* mov.l @r15+,r14 */
+    /* RTS computes the return address from PR before executing its delay
+     * slot. Restoring preserved R14 is independent of that address and is a
+     * legal SH4 delay-slot operation. This deletes one executed NOP and one
+     * 16-bit word from every emitted return.
+     */
     sc_emit(c, sh4_rts());
-    sc_emit(c, sh4_nop());
+    sc_emit(c, 0x6ef6); /* mov.l @r15+,r14 (RTS delay slot) */
 }
 
 /* Patch one short SH4 conditional branch (BF/BT, PC+4 relative). */
@@ -326,6 +330,45 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
         return false;
     u = (uint32_t) v->op1->constant;
     signed_value = (int32_t) u;
+    /* C signed division truncates toward zero, not negative infinity.
+     * For a positive power-of-two divisor d <= 128:
+     *
+     *   quotient = (x + (x < 0 ? d-1 : 0)) >> log2(d).
+     *   remainder = x - (quotient << log2(d)).
+     *
+     * Biasing negative x before SHAD avoids its floor-division rounding,
+     * including INT_MIN. No 32-iteration software divide or FPU is needed.
+     * Restrict d<=128 so the bias fits a single SH4 ADD #imm8.
+     */
+    if ((v->opcode == VIR_OP_SDIV || v->opcode == VIR_OP_SREM) &&
+        u && u <= 128u && !(u & (u - 1))) {
+        int bits = 0;
+        for (uint32_t x = u; x > 1; x >>= 1)
+            bits++;
+        if (u == 1) {
+            if (v->opcode == VIR_OP_SDIV)
+                sh4_vir_load(s, v->op0);
+            else
+                sc_emit(c, sh4_mov_imm8(0, 0));
+            return true;
+        }
+        sh4_vir_load(s, v->op0);
+        if (v->opcode == VIR_OP_SREM)
+            sc_emit(c, sh4_mov_rr(0, 3)); /* save original dividend */
+        sc_emit(c, 0x4011);              /* cmp/pz r0 */
+        int nonnegative = sc_emit(c, 0x8900); /* bt no-bias */
+        sc_emit(c, sh4_add_imm8(0, (int) u - 1));
+        sh4_vir_patch8(c, nonnegative, 0x8900, c->length);
+        sc_emit(c, sh4_mov_imm8(1, -bits));
+        sc_emit(c, 0x401c); /* shad r1,r0: signed right shift */
+        if (v->opcode == VIR_OP_SREM) {
+            sc_emit(c, sh4_mov_imm8(1, bits));
+            sc_emit(c, 0x401c); /* shad r1,r0: quotient << bits */
+            sc_emit(c, 0x600b); /* neg r0,r0 */
+            sc_emit(c, sh4_add_rr(3, 0)); /* remainder = x - q*d */
+        }
+        return true;
+    }
 
     /* Power-of-two unsigned division and remainder are native SH4 shifts and a
      * single AND immediate, not a 32-iteration software divider. Invariant
