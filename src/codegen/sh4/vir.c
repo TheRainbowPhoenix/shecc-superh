@@ -59,6 +59,7 @@ typedef struct {
     int root_slots[SH4_VIR_MAX_VALUES]; /* Root ID -> sized stack allocation */
     int root_count;
     int block_words[SH4_VIR_MAX_BLOCKS];
+    bool layout_fallthrough;
     unsigned char switch_kind[SH4_VIR_MAX_BLOCKS]; /* head=1, skipped=2 */
     int switch_selector[SH4_VIR_MAX_BLOCKS];
     sh4_vir_fixup_t fixups[SH4_VIR_MAX_FIXUPS];
@@ -1582,7 +1583,8 @@ static void sh4_vir_switch_emit(sh4_vir_state_t *s,
     }
 }
 
-static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
+static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block,
+                          const vir_block_t *next)
 {
     sh4cc_compiler *c = &s->code;
     const vir_value_t *v = block->head;
@@ -1592,10 +1594,11 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
         sc_fail(c, "VIR block id outside SH4 range");
         return;
     }
-    /* Every preceding block terminates with an explicit transfer. The
-     * first block has no pending literals from another function.
+    /* A preceding fallthrough may execute a pool guard; every branch
+     * target is recorded after that guard and its data.
      */
-    sh4_vir_pool_boundary(s, false);
+    sh4_vir_pool_boundary(s, s->layout_fallthrough);
+    s->layout_fallthrough = false;
     s->block_words[block->id] = c->length;
     s->pending_t_block = -1;
     sh4_vir_prepare_t(s, block);
@@ -1654,7 +1657,12 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
         sh4_vir_epilogue(s);
         break;
     case VIR_TERM_JUMP:
-        sh4_vir_jump(s, block->outgoing, slot_floor);
+        if (next && block->outgoing->to == next) {
+            sh4_vir_edge_copies(s, block->outgoing);
+            s->layout_fallthrough = true;
+        } else {
+            sh4_vir_jump(s, block->outgoing, slot_floor);
+        }
         break;
     case VIR_TERM_BRANCH: {
         int false_here;
@@ -1680,6 +1688,45 @@ static void sh4_vir_block(sh4_vir_state_t *s, const vir_block_t *block)
          * All other edges keep the general branch/fixup path.
          */
         const vir_edge_t *edges[2] = {block->true_edge, block->false_edge};
+
+        /* Lay out one successor directly after the selected edge copies.
+         * A single opposite phi copy has a bounded emitter length even
+         * for a maximum-sized frame; larger edges use the old stubs.
+         */
+        for (int i = 0; next && i < 2; i++) {
+            const vir_edge_t *fall = edges[i];
+            const vir_edge_t *other = edges[1 - i];
+            if (fall->to != next || other->arg_count > 1)
+                continue;
+            uint16_t op = i ? true_op : false_op;
+            int target = s->block_words[other->to->id];
+            int delta = target - c->length - 2;
+            if (!other->arg_count && target >= 0 &&
+                delta >= -128 && delta <= 127) {
+                uint16_t slot = delta < 127 ?
+                    sh4_vir_take_slot(s, slot_floor, false) : sh4_nop();
+                if (slot != sh4_nop())
+                    op = (uint16_t) (op + 0x0400u);
+                int site = sc_emit(c, op);
+                if (slot != sh4_nop())
+                    sc_emit(c, slot);
+                sh4_vir_patch8(c, site, op, target);
+            } else {
+                op = i ? false_op : true_op;
+                uint16_t slot = sh4_vir_take_slot(s, slot_floor, false);
+                if (slot != sh4_nop())
+                    op = (uint16_t) (op + 0x0400u);
+                int site = sc_emit(c, op);
+                if (slot != sh4_nop())
+                    sc_emit(c, slot);
+                sh4_vir_jump(s, other, c->length);
+                sh4_vir_patch8(c, site, op, c->length);
+            }
+            sh4_vir_edge_copies(s, fall);
+            s->layout_fallthrough = true;
+            return;
+        }
+
         for (int i = 0; i < 2; i++) {
             const vir_edge_t *edge = edges[i];
             int target = s->block_words[edge->to->id];
@@ -1922,6 +1969,49 @@ static int sh4_vir_allocate_values(sh4_vir_state_t *s,
     return spills;
 }
 
+/* Build deterministic successor traces, starting at the true entry.
+ * Prefer an existing source-order neighbor when it permits fallthrough,
+ * then an unplaced successor. Never schedule a switch test that was
+ * removed by table lowering, and retain every other block exactly once.
+ */
+static int sh4_vir_layout(sh4_vir_state_t *s, const vir_function_t *graph,
+                          const vir_block_t **order)
+{
+    unsigned char placed[SH4_VIR_MAX_BLOCKS] = {0};
+    const vir_block_t *b = graph->blocks;
+    int count = 0;
+    while (b) {
+        placed[b->id] = 1;
+        order[count++] = b;
+        const vir_block_t *next = NULL;
+        if (s->switch_kind[b->id] != 1) {
+            if (b->terminator == VIR_TERM_JUMP) {
+                const vir_block_t *to = b->outgoing->to;
+                if (!placed[to->id] && s->switch_kind[to->id] != 2)
+                    next = to;
+            } else if (b->terminator == VIR_TERM_BRANCH) {
+                const vir_edge_t *edges[2] = {b->true_edge, b->false_edge};
+                for (int i = 0; i < 2; i++) {
+                    const vir_block_t *to = edges[i]->to;
+                    if (placed[to->id] || s->switch_kind[to->id] == 2 ||
+                        edges[1 - i]->arg_count > 1)
+                        continue;
+                    if (!next || to == b->next)
+                        next = to;
+                }
+            }
+        }
+        if (!next)
+            for (const vir_block_t *p = graph->blocks; p; p = p->next)
+                if (!placed[p->id] && s->switch_kind[p->id] != 2) {
+                    next = p;
+                    break;
+                }
+        b = next;
+    }
+    return count;
+}
+
 /* Each function owns its frame, phi-copies, and local branch fixups, while
  * sharing the final SH4 word stream with the other direct callees.
  */
@@ -2032,17 +2122,18 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
         *error = "SH4 entry parameter count mismatch";
         return -1;
     }
-    for (const vir_block_t *b = graph->blocks; b; b = b->next) {
-        if (s->switch_kind[b->id] == 2)
-            continue;
-        sh4_vir_block(s, b);
+    const vir_block_t *order[SH4_VIR_MAX_BLOCKS];
+    int count = sh4_vir_layout(s, graph, order);
+    s->layout_fallthrough = false;
+    for (int i = 0; i < count; i++) {
+        const vir_block_t *next = i + 1 < count ? order[i + 1] : NULL;
+        sh4_vir_block(s, order[i], next);
         if (s->code.error)
             break;
     }
 
-    /* The last block also terminates explicitly. Flush before the next
-     * function's entry is assigned, so data can never be executed.
-     */
+    /* The last block has no next block and must transfer explicitly. */
+    
     sh4_vir_flush_pool(s, false);
     for (int i = 0; i < s->fixup_count && !s->code.error; i++) {
         sh4_vir_fixup_t *fix = &s->fixups[i];
