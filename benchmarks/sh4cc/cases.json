@@ -92,6 +92,24 @@
       "expected": 122,
       "tier": "advanced",
       "require_vir": true
+    },
+    {
+      "name": "t_signed_zero",
+      "expected": 71,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "t_inverted_compare",
+      "expected": 22,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "t_live_result",
+      "expected": 54,
+      "tier": "advanced",
+      "require_vir": true
     }
   ]
 }
