@@ -329,6 +329,70 @@ int main(void)
     return ((q >> 24) & 255) + r;
 }
 """, 255),
+    "signed_pow2_large_negative": ("""int main(void)
+{
+    volatile int x = -1234567;
+    int q = x / -1024;
+    int r = x % -1024;
+    return (q == 1205) + 2 * (r == -647);
+}
+""", 3),
+    "signed_pow2_intmin_divisor": ("""int main(void)
+{
+    volatile int x = (-2147483647 - 1);
+    int q = x / (-2147483647 - 1);
+    int r = x % (-2147483647 - 1);
+    return (q == 1) + 2 * (r == 0);
+}
+""", 3),
+    "unsigned_pow2_large": ("""int main(void)
+{
+    volatile unsigned int x = 0xf1234567u;
+    unsigned int q = x / 0x80000000u;
+    unsigned int r = x % 0x80000000u;
+    return (q == 1u) + 2 * (r == 0x71234567u);
+}
+""", 3),
+    "signed_const_odd_negative": ("""int main(void)
+{
+    volatile int x = -131;
+    int q = x / -7;
+    int r = x % -7;
+    return (q == 18) + 2 * (r == -5);
+}
+""", 3),
+    "signed_const_odd_positive": ("""int main(void)
+{
+    volatile int x = 130;
+    int q = x / -7;
+    int r = x % -7;
+    return (q == -18) + 2 * (r == 4);
+}
+""", 3),
+    "unsigned_const_odd_correction": ("""int main(void)
+{
+    volatile unsigned int x = 0xffffffffu;
+    unsigned int q = x / 7u;
+    unsigned int r = x % 7u;
+    return (q == 613566756u) + 2 * (r == 3u);
+}
+""", 3),
+    "unsigned_const_high_divisor": ("""int main(void)
+{
+    volatile unsigned int x = 0xf1234567u;
+    unsigned int q = x / 0x80000001u;
+    unsigned int r = x % 0x80000001u;
+    return (q == 1u) + 2 * (r == 0x71234566u);
+}
+""", 3),
+    "signed_const_intmin": ("""int main(void)
+{
+    volatile int x = (-2147483647 - 1);
+    int q = x / 7;
+    int r = x % 7;
+    return (q == -306783378) + 2 * (r == -2);
+}
+""", 3),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
