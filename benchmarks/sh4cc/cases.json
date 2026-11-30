@@ -128,6 +128,24 @@
       "expected": 27,
       "tier": "advanced",
       "require_vir": true
+    },
+    {
+      "name": "coalesce_live_phi",
+      "expected": 266,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "parallel_mixed_cycles",
+      "expected": 197,
+      "tier": "advanced",
+      "require_vir": true
+    },
+    {
+      "name": "parallel_duplicate_source",
+      "expected": 323,
+      "tier": "advanced",
+      "require_vir": true
     }
   ]
 }
