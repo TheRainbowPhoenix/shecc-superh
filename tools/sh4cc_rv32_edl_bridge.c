@@ -1,12 +1,12 @@
 /*
  * EXPERIMENTAL: Run the real shecc C frontend, VIR optimizer and RV32 backend
- * inside RuK's SH4 Toybox EDL. This proof-of-concept assumes a fixed 0x8c800000
- * arena, only bounded input files and no real EDL relocation.
+ * as a SH4 Toybox EDL. Relocation records now cover all allocated SH4
+ * absolute references, but full real-firmware loader ABI remains unverified.
  *
  * Build src/main.c as SH4 with -Dmain=shecc_rv32_main and
  * -DSH4CC_EDL_SMALL_ARENAS; this file supplies the Toybox SHL1 host adapter.
- * Not a hardware-safe release EDL. Requires a real relocation-capable loader
- * and a production allocator before deployment to an EX-word device.
+ * The adapter uses fixed-capacity arenas with stack/heap guards and fails
+ * closed if the SHL1 host does not expose a safely separated stack.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -33,17 +33,61 @@ static struct {
 /* Fixed-capacity, reclaiming malloc. All state lives inside the compiled ELF.
  * Intended only for RuK's pinned 0xF0000-byte program arena.
  */
-static unsigned char heapspace[380000] __attribute__((aligned(8)));
+#define HEAP_CAPACITY 380000u
+#define HEAP_MAGIC 0x53484c42u
+#define STACK_MIN_BYTES 8192u
+#define ARENA_MIN_FREE_BYTES 32768u
+
+static unsigned char heapspace[HEAP_CAPACITY] __attribute__((aligned(8)));
 static unsigned heapused;
+static unsigned heap_peak;
+static unsigned heap_alloc_failure;
+static uintptr_t stack_floor;
+static uintptr_t stack_top;
+static uintptr_t stack_low_water;
 typedef struct HeapBlock {
     unsigned size, free;
     struct HeapBlock *next;
+    uint32_t magic; /* 16-byte header keeps 8-byte user alignment */
 } HeapBlock;
 static HeapBlock *heaphead;
+
+/* Stack resides outside the EDL image in Toybox SHL1. Keep a reserve for
+ * native compiler recursion, which can grow substantially with C nesting. */
+static int stack_guard_ok(void)
+{
+    uintptr_t sp;
+    __asm__ volatile("mov r15,%0" : "=r"(sp));
+    if (sp < stack_low_water)
+        stack_low_water = sp;
+    return sp > stack_floor + STACK_MIN_BYTES && sp <= stack_top;
+}
+
+static void *block_payload(HeapBlock *b)
+{
+    return b + 1;
+}
+
+static HeapBlock *find_allocated(void *p)
+{
+    for (HeapBlock *b = heaphead; b; b = b->next) {
+        if (b->magic != HEAP_MAGIC)
+            return NULL;
+        if (block_payload(b) == p)
+            return !b->free ? b : NULL;
+    }
+    return NULL;
+}
 static void *rv_malloc(size_t n)
 {
-    if (!n || n > 393216u)
+    if (!n)
         return 0;
+    if (n > sizeof heapspace - sizeof(HeapBlock) ||
+        !stack_guard_ok()) {
+        heap_alloc_failure++;
+        errno = ENOMEM;
+        return NULL;
+    }
     n = (n + 7u) & ~7u;
     for (HeapBlock *b = heaphead; b; b = b->next)
         if (b->free && b->size >= n) {
@@ -51,6 +95,7 @@ static void *rv_malloc(size_t n)
                 HeapBlock *c = (HeapBlock *) ((unsigned char *) (b + 1) + n);
                 c->size = b->size - n - sizeof(HeapBlock);
                 c->free = 1;
+                c->magic = HEAP_MAGIC;
                 c->next = b->next;
                 b->next = c;
                 b->size = n;
@@ -58,12 +103,16 @@ static void *rv_malloc(size_t n)
             b->free = 0;
             return b + 1;
         }
-    if (heapused + n + sizeof(HeapBlock) > sizeof heapspace)
-        return 0;
+    if (n > sizeof heapspace - heapused - sizeof(HeapBlock)) {
+        heap_alloc_failure++;
+        errno = ENOMEM;
+        return NULL;
+    }
     HeapBlock *b = (HeapBlock *) (heapspace + heapused);
     b->size = n;
     b->free = 0;
     b->next = 0;
+    b->magic = HEAP_MAGIC;
     if (!heaphead)
         heaphead = b;
     else {
@@ -73,6 +122,8 @@ static void *rv_malloc(size_t n)
         t->next = b;
     }
     heapused += n + sizeof(HeapBlock);
+    if (heapused > heap_peak)
+        heap_peak = heapused;
     return b + 1;
 }
 void *malloc(size_t n)
@@ -83,7 +134,11 @@ void free(void *p)
 {
     if (!p)
         return;
-    HeapBlock *b = (HeapBlock *) p - 1;
+    HeapBlock *b = find_allocated(p);
+    if (!b) {
+        errno = EINVAL;
+        abort();
+    }
     b->free = 1;
     for (HeapBlock *t = heaphead; t && t->next;) {
         if (t->free && t->next->free &&
@@ -112,7 +167,11 @@ void *realloc(void *p, size_t n)
         free(p);
         return 0;
     }
-    HeapBlock *b = (HeapBlock *) p - 1;
+    HeapBlock *b = find_allocated(p);
+    if (!b) {
+        errno = EINVAL;
+        return NULL;
+    }
     if (n <= b->size)
         return p;
     void *q = malloc(n);
@@ -148,15 +207,14 @@ static int shim_file_size(const char *name)
     typedef int (*fnt)(const char *);
     return API_FN(SH_SIZE + 1, fnt)(name);
 }
+/* No second allocator may carve allocations out of the same buffer as
+ * malloc/free: that previously corrupted the intrusive free-list. All
+ * supported allocations must use the bounded malloc implementation. */
 void *_sbrk(ptrdiff_t increment)
 {
-    if (increment < 0 || heapused + (size_t) increment > sizeof heapspace) {
-        errno = ENOMEM;
-        return (void *) -1;
-    }
-    void *p = heapspace + heapused;
-    heapused = (heapused + (size_t) increment + 7u) & ~7u;
-    return p;
+    (void) increment;
+    errno = ENOMEM;
+    return (void *) -1;
 }
 int _open(const char *path, int flags, int mode)
 {
@@ -309,8 +367,26 @@ int _unlink(const char *p)
 int edl_main(const uint32_t *api)
 {
     shl = api;
-    if (api[23] != 0x53484c31u)
+    if (!api || api[23] != 0x53484c31u || api[24] != 1u)
         return 2;
+    /* SHL1 extends EDL1: words 17..20 give arena and native stack bounds.
+     * Protect the stack from this large resident compiler's static image. */
+    uintptr_t arena_start = (uintptr_t) api[17];
+    uintptr_t arena_end = (uintptr_t) api[18];
+    uintptr_t stack_start = (uintptr_t) api[19];
+    uintptr_t stack_end = (uintptr_t) api[20];
+    extern char _end[];
+    if (arena_start >= arena_end || stack_start >= stack_end ||
+        arena_end - arena_start < 0xf0000u ||
+        (uintptr_t) _end > arena_end - ARENA_MIN_FREE_BYTES ||
+        (stack_start < arena_end && stack_end > arena_start) ||
+        stack_end - stack_start < STACK_MIN_BYTES * 2)
+        return 3;
+    stack_floor = stack_start;
+    stack_top = stack_end;
+    stack_low_water = stack_end;
+    if (!stack_guard_ok())
+        return 3;
     if (__builtin_setjmp(sh4cc_jump))
         return sh4cc_exit_code;
     /* Real SHL1 argv: argv[0] is Toybox, argv[1] this command. */
