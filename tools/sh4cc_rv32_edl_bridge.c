@@ -417,10 +417,11 @@ int edl_main(const uint32_t *api)
     uintptr_t arena_end = (uintptr_t) api[18];
     uintptr_t stack_start = (uintptr_t) api[19];
     uintptr_t stack_end = (uintptr_t) api[20];
-    extern char _end[];
+    /* SH4 ELF linker defines symbol _end; C symbol 'end' gets the ABI '_' prefix. */
+    extern char end[];
     if (arena_start >= arena_end || stack_start >= stack_end ||
         arena_end - arena_start < 0xf0000u ||
-        (uintptr_t) _end > arena_end - ARENA_MIN_FREE_BYTES ||
+        (uintptr_t) end > arena_end - ARENA_MIN_FREE_BYTES ||
         (stack_start < arena_end && stack_end > arena_start) ||
         stack_end - stack_start < STACK_MIN_BYTES * 2)
         return 3;
@@ -428,7 +429,7 @@ int edl_main(const uint32_t *api)
     stack_top = stack_end;
     stack_low_water = stack_end;
     last_arena_end = arena_end;
-    last_image_end = (uintptr_t) _end;
+    last_image_end = (uintptr_t) end;
     if (!stack_guard_ok())
         return 3;
     if (__builtin_setjmp(sh4cc_jump)) {
