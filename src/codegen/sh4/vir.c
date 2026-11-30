@@ -28,6 +28,7 @@ typedef struct {
     int stack_root_base;
     int scratch_base;
     int stack_size;
+    int bank_count; /* Callee-saved R8-R12 cache up to 80 frame slots. */
     int block_words[SH4_VIR_MAX_BLOCKS];
     sh4_vir_fixup_t fixups[SH4_VIR_MAX_FIXUPS];
     int fixup_count;
@@ -80,6 +81,11 @@ static void sh4_vir_load_slot(sh4_vir_state_t *s, int slot)
         sc_emit(c, (uint16_t) (0x50e0u | slot));
         return;
     }
+    if (slot >= 16 && ((slot >> 4) - 1) < s->bank_count) {
+        int reg = 8 + (slot >> 4) - 1;
+        sc_emit(c, (uint16_t) (0x5000u | (reg << 4) | (slot & 15)));
+        return;
+    }
     sh4_vir_address(s, slot);
     sc_emit(c, sh4_movl_load(2, 0));
 }
@@ -90,6 +96,11 @@ static void sh4_vir_store_slot(sh4_vir_state_t *s, int slot)
 
     if (slot >= 0 && slot < 16) {
         sc_emit(c, (uint16_t) (0x1e00u | slot));
+        return;
+    }
+    if (slot >= 16 && ((slot >> 4) - 1) < s->bank_count) {
+        int reg = 8 + (slot >> 4) - 1;
+        sc_emit(c, (uint16_t) (0x1000u | (reg << 8) | (slot & 15)));
         return;
     }
     sh4_vir_address(s, slot);
@@ -126,6 +137,8 @@ static void sh4_vir_prologue(sh4_vir_state_t *s)
     int size = s->stack_size;
 
     sc_emit(c, 0x2fe6); /* mov.l r14,@-r15 */
+    for (int reg = 8; reg < 8 + s->bank_count; reg++)
+        sc_emit(c, (uint16_t) (0x2f06u | (reg << 4))); /* save bank */
     while (size > 0) {
         int part = size > 128 ? 128 : size;
 
@@ -133,6 +146,20 @@ static void sh4_vir_prologue(sh4_vir_state_t *s)
         size -= part;
     }
     sc_emit(c, sh4_mov_rr(15, 14));
+    /* SH4 @(disp4,Rm) encodes 16 consecutive 32-bit frame slots in one
+     * instruction. Five preserved bank registers make 80 additional slots
+     * single-instruction loads/stores instead of address calculations. */
+    for (int bank = 0; bank < s->bank_count; bank++) {
+        int reg = 8 + bank;
+        int bytes = 64 * (bank + 1);
+        sc_emit(c, sh4_mov_rr(14, reg));
+        while (bytes > 127) {
+            sc_emit(c, sh4_add_imm8(reg, 127));
+            bytes -= 127;
+        }
+        if (bytes)
+            sc_emit(c, sh4_add_imm8(reg, bytes));
+    }
 }
 
 static void sh4_vir_epilogue(sh4_vir_state_t *s)
@@ -147,6 +174,8 @@ static void sh4_vir_epilogue(sh4_vir_state_t *s)
         sc_emit(c, sh4_add_imm8(15, part));
         size -= part;
     }
+    for (int reg = 7 + s->bank_count; reg >= 8; reg--)
+        sc_emit(c, (uint16_t) (0x60f6u | (reg << 8))); /* restore bank */
     sc_emit(c, 0x6ef6); /* mov.l @r15+,r14 */
     sc_emit(c, sh4_rts());
     sc_emit(c, sh4_nop());
@@ -584,6 +613,9 @@ static int sh4_vir_compile(const vir_function_t *graph,
     s->scratch_base = s->stack_root_base + highest_root;
     s->stack_size = (s->scratch_base + biggest_phi) * 4;
     s->stack_size = (s->stack_size + 15) & -16;
+    s->bank_count = (s->stack_size - 1) / 64;
+    if (s->bank_count > 5)
+        s->bank_count = 5;
     if (s->stack_size <= 0 || s->stack_size > SH4_VIR_MAX_FRAME) {
         *error = "SH4 VIR stack frame too large";
         return -1;
