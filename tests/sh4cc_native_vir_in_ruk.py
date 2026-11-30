@@ -760,6 +760,43 @@ int main(void)
     return x & 255u;
 }
 """, 111),
+    "leaf_no_frame": ("""int main(void)
+{
+    return 42;
+}
+""", 42),
+    "leaf_four_arguments": ("""int leaf(int a, int b, int c, int d)
+{
+    return a + 2*b + 3*c + 4*d;
+}
+int main(void)
+{
+    volatile int seed = 3;
+    int first = leaf(seed, seed+1, seed+2, seed+3);
+    return first + leaf(seed+3, seed+2, seed+1, seed);
+}
+""", 90),
+    "leaf_register_pressure": ("""int leaf(int a, int b, int c, int d)
+{
+    int e = a+b, f = b+c, g = c+d, h = d+a;
+    return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h;
+}
+int main(void)
+{
+    volatile int seed = 1;
+    return leaf(seed, seed+1, seed+2, seed+3);
+}
+""", 164),
+    "leaf_division_barrier": ("""int leaf(int a, int b, int c, int d)
+{
+    return a / b + c % 7 + d;
+}
+int main(void)
+{
+    volatile int a = 81, b = 9, c = 22, d = 13;
+    return leaf(a,b,c,d);
+}
+""", 23),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
@@ -854,6 +891,14 @@ def main():
                         f"{name}/{mode}: SuperH EDL differs from host "
                         f"shecc VIR output: {len(actual)} != {len(oracle)}")
                 EDLImage(actual)
+                if name == "leaf_no_frame":
+                    text_at = int.from_bytes(actual[56:60], "big")
+                    text_len = int.from_bytes(actual[68:72], "big")
+                    text = actual[text_at:text_at + text_len - 4]
+                    # Return constant directly in RTS delay slot: no stack
+                    # traffic, register saves, frame pointer or extra MOV.
+                    assert text[:4] == bytes.fromhex("000be02a"), (
+                        name, mode, text.hex())
                 if name in ("switch_dense_table", "switch_sparse_chain"):
                     text_at = int.from_bytes(actual[56:60], "big")
                     text_len = int.from_bytes(actual[68:72], "big")
