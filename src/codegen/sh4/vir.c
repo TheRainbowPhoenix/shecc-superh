@@ -54,7 +54,6 @@ typedef struct {
     sh4cc_compiler code;
     int value_count;
     int stack_root_base;
-    int scratch_base;
     int stack_size;
     int bank_count; /* Callee-saved R8-R12 cache up to 80 frame slots. */
     int root_slots[SH4_VIR_MAX_VALUES]; /* Root ID -> sized stack allocation */
@@ -125,40 +124,6 @@ static void sh4_vir_address(sh4_vir_state_t *s, int slot)
     }
     if (bytes)
         sc_emit(c, sh4_add_imm8(2, bytes));
-}
-
-static void sh4_vir_load_slot(sh4_vir_state_t *s, int slot)
-{
-    sh4cc_compiler *c = &s->code;
-
-    if (slot >= 0 && slot < 16) {
-        sc_emit(c, (uint16_t) (0x50e0u | slot));
-        return;
-    }
-    if (slot >= 16 && ((slot >> 4) - 1) < s->bank_count) {
-        int reg = 8 + (slot >> 4) - 1;
-        sc_emit(c, (uint16_t) (0x5000u | (reg << 4) | (slot & 15)));
-        return;
-    }
-    sh4_vir_address(s, slot);
-    sc_emit(c, sh4_movl_load(2, 0));
-}
-
-static void sh4_vir_store_slot(sh4_vir_state_t *s, int slot)
-{
-    sh4cc_compiler *c = &s->code;
-
-    if (slot >= 0 && slot < 16) {
-        sc_emit(c, (uint16_t) (0x1e00u | slot));
-        return;
-    }
-    if (slot >= 16 && ((slot >> 4) - 1) < s->bank_count) {
-        int reg = 8 + (slot >> 4) - 1;
-        sc_emit(c, (uint16_t) (0x1000u | (reg << 8) | (slot & 15)));
-        return;
-    }
-    sh4_vir_address(s, slot);
-    sc_emit(c, sh4_movl_store(0, 2));
 }
 
 static void sh4_vir_move(sh4cc_compiler *c, int from, int to)
@@ -1078,8 +1043,8 @@ static uint16_t sh4_vir_take_slot(sh4_vir_state_t *s, int floor,
                 ((w >> 8) & 15u) < 15u && ((w >> 4) & 15u) < 15u;
     bool immediate = (w & 0xf000u) == 0xe000u &&
                      ((w >> 8) & 15u) < 15u;
-    bool spill = frame_store && ((w & 0xfff0u) == 0x1e00u ||
-                                w == sh4_movl_store(0, 2));
+    bool spill = frame_store && ((w & 0xff00u) == 0x1e00u ||
+                                (w & 0xff0fu) == 0x2202u);
     if (!move && !immediate && !spill)
         return sh4_nop();
     c->length--;
@@ -1177,47 +1142,128 @@ static void sh4_vir_effect(sh4_vir_state_t *s, const vir_effect_t *effect)
     }
 }
 
-/* Store each SSA edge argument to a staging slot first, so parallel phi copies
- * cannot overwrite a source value needed by a later edge argument.
+/* Physical locations 0..15 are registers; 16+ are frame spill slots.
+ * Only signed-byte constants are rematerialized. R3 is reserved for
+ * breaking a parallel-copy cycle; R0 and R2 handle memory transfers.
+ */
+#define SH4_COPY_CONST (-1)
+#define SH4_COPY_TEMP 3
+#define SH4_COPY_STACK 16
+
+static int sh4_vir_location(sh4_vir_state_t *s, const vir_value_t *v)
+{
+    if (sh4_vir_inline_constant(v))
+        return SH4_COPY_CONST;
+    if (s->fast_value[v->id])
+        return s->fast_value[v->id];
+    return SH4_COPY_STACK + s->spill_slot[v->id];
+}
+
+static void sh4_vir_copy_location(sh4_vir_state_t *s, int source, int dest,
+                                  const vir_value_t *constant)
+{
+    if (source == dest)
+        return;
+    if (dest < SH4_COPY_STACK) {
+        if (source == SH4_COPY_CONST)
+            sh4_vir_load_to(s, constant, dest);
+        else if (source < SH4_COPY_STACK)
+            sh4_vir_move(&s->code, source, dest);
+        else
+            sh4_vir_load_reg(s, source - SH4_COPY_STACK, dest);
+    } else {
+        if (source == SH4_COPY_CONST) {
+            sh4_vir_load_to(s, constant, 0);
+            source = 0;
+        } else if (source >= SH4_COPY_STACK) {
+            sh4_vir_load_reg(s, source - SH4_COPY_STACK, 0);
+            source = 0;
+        }
+        sh4_vir_store_reg(s, dest - SH4_COPY_STACK, source);
+    }
+}
+
+/* Resolve a simultaneous assignment without staging slots. An assignment
+ * is ready when its destination is no longer needed as another source.
+ * If none is ready, save one destination in R3 and rewrite every reference
+ * to its old contents. This breaks a cycle, including mixed register/spill
+ * cycles, and guarantees progress before R3 can be reused.
  */
 static void sh4_vir_edge_copies(sh4_vir_state_t *s, const vir_edge_t *edge)
 {
+    struct {
+        int source;
+        int dest;
+        const vir_value_t *constant;
+    } copies[SH4_VIR_MAX_VALUES];
     const vir_value_t *param;
+    int count = 0;
 
-    if (!edge) {
-        sc_fail(&s->code, "missing VIR control-flow edge");
+    if (!edge || edge->arg_count < 0 ||
+        edge->arg_count > SH4_VIR_MAX_VALUES) {
+        sc_fail(&s->code, "invalid VIR parallel edge arguments");
         return;
     }
-    if (edge->arg_count < 0 || edge->arg_count > SH4_VIR_MAX_VALUES) {
-        sc_fail(&s->code, "too many VIR edge arguments");
-        return;
-    }
-    param = edge->to->params;
-    for (int i = 0; i < edge->arg_count && param; i++, param = param->param_next) {
-        const vir_value_t *arg = edge->args[i];
-        if (!sh4_vir_inline_constant(arg) && s->fast_value[arg->id] &&
-            s->fast_value[arg->id] == s->fast_value[param->id])
-            continue;
-        sh4_vir_load(s, arg);
-        sh4_vir_store_slot(s, s->scratch_base + i);
-    }
-
     param = edge->to->params;
     for (int i = 0; i < edge->arg_count; i++) {
-        if (!param) {
+        if (!param || !edge->args[i]) {
             sc_fail(&s->code, "VIR edge and block argument count mismatch");
             return;
         }
         const vir_value_t *arg = edge->args[i];
-        if (sh4_vir_inline_constant(arg) || !s->fast_value[arg->id] ||
-            s->fast_value[arg->id] != s->fast_value[param->id]) {
-            sh4_vir_load_slot(s, s->scratch_base + i);
-            sh4_vir_store_value(s, param->id);
+        int source = sh4_vir_location(s, arg);
+        int dest = sh4_vir_location(s, param);
+        if (dest == SH4_COPY_CONST ||
+            (dest < SH4_COPY_STACK && (dest < 8 || dest > 13)) ||
+            (source != SH4_COPY_CONST && source < SH4_COPY_STACK &&
+             (source < 8 || source > 13))) {
+            sc_fail(&s->code, "invalid allocated VIR phi location");
+            return;
+        }
+        if (source != dest) {
+            copies[count].source = source;
+            copies[count].dest = dest;
+            copies[count++].constant = arg;
         }
         param = param->param_next;
     }
-    if (param)
+    if (param) {
         sc_fail(&s->code, "missing VIR phi arguments");
+        return;
+    }
+
+    while (count && !s->code.error) {
+        int ready = -1;
+        for (int i = 0; i < count; i++) {
+            bool needed = false;
+            for (int j = 0; j < count; j++)
+                if (copies[j].source == copies[i].dest) {
+                    needed = true;
+                    break;
+                }
+            if (!needed) {
+                ready = i;
+                break;
+            }
+        }
+        if (ready >= 0) {
+            sh4_vir_copy_location(s, copies[ready].source,
+                                  copies[ready].dest, copies[ready].constant);
+            copies[ready] = copies[--count];
+            continue;
+        }
+
+        for (int i = 0; i < count; i++)
+            if (copies[i].source == SH4_COPY_TEMP) {
+                sc_fail(&s->code, "VIR parallel copy cycle did not progress");
+                return;
+            }
+        int saved = copies[0].dest;
+        sh4_vir_copy_location(s, saved, SH4_COPY_TEMP, NULL);
+        for (int i = 0; i < count; i++)
+            if (copies[i].source == saved)
+                copies[i].source = SH4_COPY_TEMP;
+    }
 }
 
 static void sh4_vir_jump(sh4_vir_state_t *s, const vir_edge_t *edge,
@@ -1819,7 +1865,7 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
                             const vir_call_signature_t *signature,
                             const char **error)
 {
-    int highest_root = 0, biggest_phi = 0;
+    int highest_root = 0;
     int next_local_slot;
     if (!graph || !signature || signature->param_count < 0 ||
         signature->param_count > 4 || graph->next_value_id <= 0 ||
@@ -1895,13 +1941,10 @@ static int sh4_vir_emit_one(sh4_vir_state_t *s,
             if (slot >= highest_root)
                 highest_root = slot + 1;
         }
-        if (b->param_count > biggest_phi)
-            biggest_phi = b->param_count;
     }
 
     s->root_count = highest_root;
-    s->scratch_base = next_local_slot;
-    s->stack_size = (s->scratch_base + biggest_phi) * 4;
+    s->stack_size = next_local_slot * 4;
     s->stack_size = (s->stack_size + 15) & -16;
     s->bank_count = 0; /* R8-R13 now hold live SSA values. */
     if (s->stack_size < 0 || s->stack_size > SH4_VIR_MAX_FRAME) {
