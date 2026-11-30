@@ -290,6 +290,36 @@ static bool sh4_vir_binary_immediate(sh4_vir_state_t *s, const vir_value_t *v)
         return false;
     u = (uint32_t) v->op1->constant;
     signed_value = (int32_t) u;
+    /* Power-of-two unsigned division and remainder are native SH4 shifts
+     * and a single AND immediate, not a 32-iteration software divider.
+     * Invariant small powers of two are common in array/index arithmetic. */
+    if (u && !(u & (u - 1)) && v->opcode == VIR_OP_UDIV) {
+        int shift = 0;
+        for (uint32_t x = u; x > 1; x >>= 1)
+            shift++;
+        sh4_vir_load(s, v->op0);
+        if (shift >= 16) {
+            sc_emit(c, 0x4029); /* shlr16 r0 */
+            shift -= 16;
+        }
+        if (shift >= 8) {
+            sc_emit(c, 0x4019); /* shlr8 r0 */
+            shift -= 8;
+        }
+        while (shift >= 2) {
+            sc_emit(c, 0x4009); /* shlr2 r0 */
+            shift -= 2;
+        }
+        if (shift)
+            sc_emit(c, 0x4001); /* shlr r0 */
+        return true;
+    }
+    if (u && u <= 256 && !(u & (u - 1)) &&
+        v->opcode == VIR_OP_UREM) {
+        sh4_vir_load(s, v->op0);
+        sc_emit(c, (uint16_t) (0xc900u | (u - 1))); /* and #mask,r0 */
+        return true;
+    }
     if (v->opcode == VIR_OP_ADD || v->opcode == VIR_OP_SUB) {
         delta = v->opcode == VIR_OP_ADD ? signed_value : -signed_value;
         if (delta < -128 || delta > 127)
@@ -392,8 +422,12 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
     case VIR_OP_BITAND:
     case VIR_OP_BITOR:
     case VIR_OP_BITXOR:
+    case VIR_OP_SHL:
+    case VIR_OP_ASHR:
+    case VIR_OP_LSHR:
     case VIR_OP_EQ:
     case VIR_OP_SLT:
+    case VIR_OP_ULT:
     case VIR_OP_PTRADD:
         if (sh4_vir_binary_immediate(s, v))
             break;
@@ -427,6 +461,20 @@ static void sh4_vir_value(sh4_vir_state_t *s, const vir_value_t *v)
             break;
         case VIR_OP_BITXOR:
             sc_binary(c, '^');
+            break;
+        case VIR_OP_SHL:
+        case VIR_OP_ASHR:
+        case VIR_OP_LSHR:
+            /* SHAD is signed, SHLD logical; negative counts shift right.
+             * The two-operand SH4 form operates on R1 and returns it in R0. */
+            if (v->opcode != VIR_OP_SHL)
+                sc_emit(c, 0x600b); /* neg r0,r0 */
+            sc_emit(c, v->opcode == VIR_OP_ASHR ? 0x410c : 0x410d);
+            sc_emit(c, sh4_mov_rr(1, 0));
+            break;
+        case VIR_OP_ULT:
+            sc_emit(c, 0x3016); /* cmp/hi R1,R0: RHS > LHS unsigned */
+            sc_emit(c, 0x0029); /* movt r0 */
             break;
         case VIR_OP_EQ:
             sc_binary(c, T_EQ);
