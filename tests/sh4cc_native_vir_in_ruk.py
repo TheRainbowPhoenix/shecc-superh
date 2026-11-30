@@ -662,7 +662,8 @@ int main(void)
 {
     volatile int seed = 5;
     int x = seed;
-    return f(&x, 7, 9, 2) + x;
+    int ret = f(&x, 7, 9, 2);
+    return ret + x;
 }
 """, 22),
     "parallel_mixed_cycles": ("""int main(void)
@@ -684,14 +685,14 @@ int main(void)
     volatile int n = 4;
     int a = 1, b = 2, c = 3;
     for (int i = 0; i < n; i++) {
-        int olda = a;
+        int oldb = b;
         a = b;
         b = c;
-        c = olda + b;
+        c = oldb;
     }
     return 100*a + 10*b + c;
 }
-""", 703),
+""", 323),
     "signed_pow2_one": ("""int main(void)
 {
     volatile int x = -131;
